@@ -1,0 +1,234 @@
+# email-proxy
+
+A small, self-contained disposable mail server: a public SMTP receiver with a
+built-in web UI, per-address retention, locking, quotas and forwarding
+(relay email or Discord webhook). One Rust binary, SQLite storage, no runtime
+dependencies beyond the OS.
+
+```
+                    ┌────────────────────────────────────┐
+ MX (port 25) ────► │  email-proxy                       │
+                    │  ├─ SMTP server (STARTTLS)         │
+                    │  ├─ HTTP API + web UI  (loopback)   │◄──── reverse proxy (TLS, auth)
+                    │  └─ SQLite store + blob files       │
+                    └────────────────────────────────────┘
+```
+
+- **SMTP on `0.0.0.0:25`** — receives mail for any address at your domain
+  (catch-all). STARTTLS, size/rate/connection limits, SMTP-smuggling-safe.
+- **HTTP on `127.0.0.1:18025`** — REST API, SSE live updates and the web UI.
+  Loopback-only by design: put an authenticating reverse proxy (nginx, Caddy,
+  Traefik, etc.) in front, or use `AUTH_MODE=none` on a private network. The app
+  itself has no login system.
+
+## Features
+
+- Catch-all inboxes, readable instantly; optional per-address locking (private)
+  and permanent slots
+- Automatic retention: unread/read TTLs, extension on open, tombstone
+  cooldown after releasing an address (no mail leaks to the next user)
+- Forwarding to an email address (via authenticated SMTP relay) and/or a
+  Discord webhook, with daily quotas and loop prevention
+- HTML mail rendered sanitized (ammonia) inside a sandboxed iframe; remote
+  images blocked unless explicitly enabled
+- Quotas and anti-DoS limits everywhere: message size, per-address caps,
+  per-IP connection and message-rate limits, SSE caps, inflight byte budgets
+- Single-file SQLite storage, gzip-compressed message blobs on disk, janitor
+  for expired data and orphaned blobs
+
+## Prerequisites
+
+- **Docker** (easiest — see `compose.yml` or prebuilt images on GHCR), **or**
+- **Prebuilt Linux binaries** (`amd64` / `arm64`) from [GitHub Releases](https://github.com/Infarctus/email-proxy/releases), **or**
+- **Build from source**: Linux/Unix, Rust 1.85+ (edition 2024), and a C compiler (`gcc`/`cc`) for bundled SQLite and `ring`.
+
+## Quickstart
+
+### Docker Compose
+
+```sh
+# Edit MAIL_DOMAIN, SMTP_HOSTNAME, PUBLIC_ORIGIN and INTERNAL_AUTH_TOKEN in compose.yml
+# (builds locally by default, or uncomment `image: ghcr.io/infarctus/email-proxy:latest`)
+docker compose up -d
+```
+
+Inside the container, SMTP binds unprivileged port `2525` (published as host `25:2525`), HTTP binds `18025` (published loopback-only as `127.0.0.1:18025:18025`), and data is stored in `/data`. Because `compose.yml` defaults to `AUTH_MODE: header`, `http://127.0.0.1:18025` returns `401` until fronted by an authenticating proxy (or set `AUTH_MODE: none` on a private network).
+
+### Local (from source)
+
+```sh
+cargo build --release
+
+MAIL_DOMAIN=example.org \
+SMTP_BIND=127.0.0.1:2525 \
+PUBLIC_ORIGIN=http://127.0.0.1:18025 \
+DATA_DIR=/tmp/email-proxy-data \
+AUTH_MODE=none \
+./target/release/email-proxy
+```
+
+Open `http://127.0.0.1:18025` directly when `AUTH_MODE=none` is set. To test header auth locally instead, omit `AUTH_MODE=none` and send `X-Auth-User`:
+
+```sh
+curl -H 'X-Auth-User: 100001' http://127.0.0.1:18025/api/me
+```
+
+`GET /healthz` is unauthenticated and reports SMTP liveness.
+
+## The auth contract
+
+The app has no user accounts of its own. Two authentication modes are
+supported, selected with `AUTH_MODE`:
+
+### `AUTH_MODE=header` (default)
+
+The app trusts two request headers that your fronting proxy must set (and
+strip from client traffic):
+
+- `X-Auth-User` — user ID, an opaque identifier of **1–64 characters** from
+  `[A-Za-z0-9._@-]`. Numeric OAuth IDs, Keycloak `sub` UUIDs, emails and
+  usernames all work; pick whatever claim your identity provider guarantees
+  to be stable and unique (prefer `sub`).
+- `X-Auth-Name` — optional display name, percent-encoded UTF-8
+
+Additionally, set a shared secret between the proxy and the app
+(`INTERNAL_AUTH_TOKEN`, compared in constant time via the `X-Internal-Auth`
+header). Without it, any local process able to reach the loopback port could
+impersonate any user ID — the app logs a warning at startup when it is unset.
+See `deploy/email-proxy-internal-auth.conf.example`.
+
+Any OIDC/OAuth provider works, since the app only sees the gateway-injected
+headers. For Keycloak there is a ready-made oauth2-proxy + nginx example in
+`deploy/keycloak-oauth2-proxy.conf.example`; Authentik, authelia or a small
+custom `auth_request` sidecar work the same way.
+
+### `AUTH_MODE=none`
+
+No authentication at all: every request is served as a single fixed user
+(`anonymous` / `Anonymous` by default, configurable via
+`AUTH_ANONYMOUS_USER_ID` / `AUTH_ANONYMOUS_USER_NAME`). Useful for local
+testing or fully private deployments. The app logs a loud warning at startup;
+only run this mode when the HTTP listener is unreachable by untrusted parties
+(keep `HTTP_BIND=127.0.0.1:...` or guard it with a firewall).
+
+Because there is no account to tie addresses to, this mode changes the
+address model:
+
+- **Permanent slots are disabled.** Creating or promoting a permanent address
+  returns `403` (the UI hides the permanent-slot section entirely).
+- **Locking an address requires a password** (4–128 chars, hashed with
+  argon2). The lock is not tied to the anonymous identity; anyone who knows
+  the password can open, read, extend or delete the mailbox, and anyone
+  without it gets `403 Password required` / `403 Incorrect password`.
+- The dashboard prompts for the password when opening a locked inbox and
+  sends it as the `X-Inbox-Password` header on every gated API call (it is
+  never written to disk; keep it per browser session only). API clients pass
+  the same header, or `"password"` in the JSON body for
+  `POST /api/addresses/{lp}/lock` and `POST /api/addresses/generate`.
+- The address list shows every currently password-locked address, since they
+  all belong to the single anonymous identity.
+
+### Auth configuration variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AUTH_MODE` | `header` | `header` (trust gateway headers) or `none` (no authentication) |
+| `AUTH_USER_HEADER` | `X-Auth-User` | Header carrying the user ID |
+| `AUTH_NAME_HEADER` | `X-Auth-Name` | Header carrying the display name |
+| `INTERNAL_AUTH_HEADER` | `X-Internal-Auth` | Header carrying the gateway shared secret |
+| `AUTH_ANONYMOUS_USER_ID` | `anonymous` | Fixed user ID in `none` mode |
+| `AUTH_ANONYMOUS_USER_NAME` | `Anonymous` | Fixed display name in `none` mode |
+
+## Configuration (environment variables)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MAIL_DOMAIN` | `example.org` | Domain the server accepts mail for (catch-all) |
+| `SMTP_HOSTNAME` | `mx.<MAIL_DOMAIN>` | Hostname announced in SMTP banners |
+| `SMTP_BIND` | `0.0.0.0:25` | SMTP listen address |
+| `HTTP_BIND` | `127.0.0.1:18025` | HTTP listen address |
+| `DATA_DIR` | `./data` | SQLite DB + blob storage directory |
+| `PUBLIC_ORIGIN` | `https://inbox.<MAIL_DOMAIN>` | Public origin used by the CSRF guard |
+| `TLS_CERT_PATH` / `TLS_KEY_PATH` | *(unset)* | PEM files for SMTP STARTTLS (disabled if unset); reloaded on SIGHUP |
+| `INTERNAL_AUTH_TOKEN` | *(unset)* | Shared secret required in `X-Internal-Auth` (recommended; header configurable via `INTERNAL_AUTH_HEADER`) |
+| `RUST_LOG` | `info` | Log filter (`tracing` syntax) |
+
+Retention (seconds): `UNREAD_TTL_SECS` (24h), `READ_TTL_SECS` (4h),
+`PERMANENT_UNREAD_TTL_SECS` (7d), `PERMANENT_READ_TTL_SECS` (24h),
+`IDLE_UNLOCKED_TTL_SECS` (24h), `TOMBSTONE_TTL_SECS` (90d),
+`LOCK_DURATION_SECS` (7d), `MAX_LOCK_HORIZON_SECS` (7d).
+
+Limits: `MAX_MESSAGE_BYTES` (15 MiB), `MAX_RECIPIENTS` (20),
+`MAX_TOTAL_BYTES` (1 GiB), `MAX_UNCLAIMED_BYTES` (256 MiB),
+`MAX_UNCLAIMED_MESSAGES` (500), `MAX_MESSAGES_PER_ADDRESS` (100),
+`MAX_BYTES_PER_ADDRESS` (64 MiB), `MAX_LOCKS_PER_USER` (50),
+`MAX_PERMANENT_PER_USER` (5), `MAX_CONNS_PER_IP` (10),
+`MAX_SMTP_CONNS_GLOBAL` (64), `MAX_SMTP_INFLIGHT_BYTES` (64 MiB),
+`MAX_MSGS_PER_IP_PER_MIN` (30), `MAX_SSE_PER_USER` (8),
+`MAX_FORWARD_BYTES` (5 MiB), `MAX_FORWARD_INFLIGHT_BYTES` (64 MiB),
+`MAX_RELAY_EMAILS_PER_DAY` (100).
+
+Outbound relay (optional, enables email forwarding): `SMTP_RELAY_HOST`,
+`SMTP_RELAY_PORT` (587), `SMTP_RELAY_TLS` (`starttls` or `smtps`),
+`SMTP_RELAY_USER`, `SMTP_RELAY_PASS`, `SMTP_RELAY_FROM`.
+
+## Production deployment
+
+1. **Bootstrap** a dedicated user and data directory:
+
+   ```sh
+   sudo useradd --system --home /var/lib/email-proxy --shell /usr/sbin/nologin email-proxy
+   sudo install -d -m 0700 -o email-proxy -g email-proxy /var/lib/email-proxy/data
+   ```
+
+2. **Install** the binary and the systemd unit:
+
+   ```sh
+   sudo install -m 0755 target/release/email-proxy /usr/local/bin/email-proxy
+   sudo install -m 0644 deploy/email-proxy.service /etc/systemd/system/
+   # edit the unit: set your domain, origins and TLS paths
+   sudo systemctl daemon-reload && sudo systemctl enable --now email-proxy
+   ```
+
+3. **Front with a reverse proxy (pick one)**:
+   - **nginx**: copy `deploy/email-proxy.conf` to `/etc/nginx/conf.d/`, point it at your `auth_request` backend (see `deploy/keycloak-oauth2-proxy.conf.example` for a full Keycloak + oauth2-proxy setup), install the shared-secret snippet (`deploy/email-proxy-internal-auth.conf.example`), then `sudo nginx -t && sudo systemctl reload nginx`.
+   - **Caddy**: see `deploy/Caddyfile.example` — includes both a zero-IdP **Basic Auth** setup for solo/small-team use (each username becomes an isolated mailbox owner) and a `forward_auth` setup for Authelia/Authentik.
+   - **Traefik**: see `deploy/traefik-labels.example.yml` — Docker Compose override with ForwardAuth or BasicAuth + `X-Internal-Auth` and SSE flushing.
+   - **Private / Tailscale only (no public UI)**: run with `AUTH_MODE=none` and expose `127.0.0.1:18025` only on your tailnet (e.g. `tailscale serve --bg http://127.0.0.1:18025` with `PUBLIC_ORIGIN=https://<node>.<tailnet>.ts.net`).
+
+4. **DNS**: point an MX record at your host (e.g. `MX example.org -> mx.example.org`),
+   an A/AAAA record for the MX hostname, and one for the web host. Get a
+   Let's Encrypt certificate and sync it into the app's TLS paths —
+   `deploy/sync-tls.sh` is a ready-made certbot deploy hook: it atomically
+   copies the cert and sends SIGHUP so STARTTLS reloads without downtime.
+
+5. **Email forwarding (optional)**: most cloud providers block outbound
+   TCP 25. Configure an authenticated SMTP relay in
+   `/etc/email-proxy/relay.env` (see `deploy/relay.env.example`) or via container
+   environment variables.
+
+On SELinux systems (Fedora/RHEL), `deploy/email_proxy_nginx.te` is a policy
+module allowing nginx to connect to the loopback backend port (after loading it,
+label the port with `sudo semanage port -a -t email_proxy_backend_port_t -p tcp 18025`).
+
+## Security notes
+
+- STARTTLS on SMTP; sessions reset state after the TLS handshake (RFC 3207)
+- All HTML is sanitized with ammonia and rendered in a sandboxed iframe with
+  `default-src 'none'` CSP; attachments download with `nosniff` + sandbox CSP
+- SQL is fully parameterized; blob paths are UUID-validated (no traversal)
+- Ownership checks are deny-by-default; released addresses blackhole mail
+  during the tombstone cooldown
+- Rate limits and byte budgets bound memory/CPU per IP and globally
+
+## Development
+
+```sh
+cargo test                                # retention, quotas, tombstones, auth, SMTP+HTTP e2e, SSE, forwarding
+cargo clippy --all-targets -- -D warnings # zero warnings enforced in CI
+cargo fmt --check
+```
+
+## License
+
+[MIT](LICENSE)

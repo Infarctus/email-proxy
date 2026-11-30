@@ -1,0 +1,21 @@
+# Shared secret snippet between nginx and the email-proxy loopback HTTP server.
+#
+# The header name defaults to X-Internal-Auth and can be changed on the app
+# side with INTERNAL_AUTH_HEADER (set the matching header here if you do).
+# Install steps (generate a fresh secret per installation; never commit the real file):
+#   1. Generate a 256-bit hex secret:
+#        SECRET=$(openssl rand -hex 32)
+#   2. Create /etc/nginx/snippets/email-proxy-internal-auth.conf (root:root, mode 0600):
+#        printf 'proxy_set_header X-Internal-Auth "%s";\n' "$SECRET" \
+#          | sudo install -o root -g root -m 0600 /dev/stdin /etc/nginx/snippets/email-proxy-internal-auth.conf
+#   3. Add the matching token to the systemd EnvironmentFile (/etc/email-proxy/relay.env,
+#      root:root, mode 0600):
+#        INTERNAL_AUTH_TOKEN=<same openssl rand -hex 32 output>
+#   4. Uncomment `include /etc/nginx/snippets/email-proxy-internal-auth.conf;` in the three
+#      upstream locations (/api/events, /api/, /) of your email-proxy vhost,
+#      then test with `sudo nginx -t`, restart email-proxy, and reload nginx.
+#
+# Without INTERNAL_AUTH_TOKEN set, the app trusts X-Auth-User from any local caller
+# and logs a warning at startup. Setting the token is strongly recommended.
+
+proxy_set_header X-Internal-Auth "<openssl rand -hex 32 output>";

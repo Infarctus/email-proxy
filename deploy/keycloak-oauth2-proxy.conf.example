@@ -1,0 +1,88 @@
+# Keycloak (OIDC) gateway example for email-proxy.
+#
+# The app never talks to Keycloak itself: an authenticating gateway (here
+# oauth2-proxy) validates the OIDC session and injects the identity headers.
+# With this setup:
+#
+#   X-Auth-User  <- Keycloak `sub` claim  (stable UUID, one per account)
+#   X-Auth-Name  <- Keycloak `preferred_username`
+#
+# Map a different claim by changing --user-id-claim. Any opaque ID of
+# 1-64 chars from [A-Za-z0-9._@-] is accepted by the app (numeric OAuth IDs,
+# UUIDs, emails, usernames), so other gateways (Authentik, authelia, a custom
+# auth_request sidecar) work identically. Header names are configurable via
+# AUTH_USER_HEADER / AUTH_NAME_HEADER / INTERNAL_AUTH_HEADER if your gateway
+# uses different ones.
+#
+# 1. Keycloak: create a confidential client `email-proxy` in your realm with
+#    a valid redirect URI: https://inbox.example.org/oauth2/callback
+#    No special mappers needed; `sub` is always present. The test user needs
+#    an email address set (oauth2-proxy requires an email claim).
+#
+# 2. Run oauth2-proxy (systemd unit or container; validated with v7.15.x), e.g.:
+#
+#    /etc/oauth2-proxy/email-proxy.env (root:root, mode 0600):
+#      OAUTH2_PROXY_PROVIDER=keycloak-oidc
+#      OAUTH2_PROXY_CLIENT_ID=email-proxy
+#      OAUTH2_PROXY_CLIENT_SECRET=<from Keycloak>
+#      # Note: the issuer URL flag is --oidc-issuer-url for ALL providers,
+#      # including keycloak-oidc (there is no OAUTH2_PROXY_KEYCLOAK_OIDC_ISSUER_URL):
+#      OAUTH2_PROXY_OIDC_ISSUER_URL=https://keycloak.example.org/realms/myrealm
+#      OAUTH2_PROXY_USER_ID_CLAIM=sub
+#      OAUTH2_PROXY_SET_XAUTHREQUEST=true
+#      OAUTH2_PROXY_COOKIE_SECRET=<openssl rand -base64 32 | head -c 32>
+#      OAUTH2_PROXY_COOKIE_SECURE=true
+#      OAUTH2_PROXY_COOKIE_HTTPONLY=true
+#      OAUTH2_PROXY_EMAIL_DOMAINS=*
+#      OAUTH2_PROXY_HTTP_ADDRESS=127.0.0.1:4180
+#      OAUTH2_PROXY_UPSTREAMS=http://127.0.0.1:18025/
+#      # v7.15 logs a warning unless PKCE is configured:
+#      OAUTH2_PROXY_CODE_CHALLENGE_METHOD=S256
+#
+# 3. Use the nginx snippet below in the email-proxy vhost (replaces the
+#    generic /_auth block from deploy/email-proxy.conf).
+#
+# 4. Keep the shared-secret snippet (X-Internal-Auth / INTERNAL_AUTH_TOKEN)
+#    installed as shown in deploy/email-proxy-internal-auth.conf.example so
+#    that only the gateway can set the identity headers.
+
+# --- nginx: replace the generic /_auth location with this keycloak one ------
+#
+#     location = /_auth {
+#         internal;
+#         proxy_pass http://127.0.0.1:4180/oauth2/auth;
+#         proxy_pass_request_body off;
+#         proxy_set_header Content-Length "";
+#         # Never trust client-supplied identity headers. Unlike the generic
+#         # template, do NOT strip the Cookie header here: oauth2-proxy needs
+#         # the session cookie to authenticate the subrequest.
+#         proxy_set_header X-Auth-User "";
+#         proxy_set_header X-Auth-Name "";
+#     }
+#
+#     # Unauthenticated visitors are sent to the oauth2-proxy login flow,
+#     # which redirects to Keycloak and back:
+#     location @login {
+#         return 302 /oauth2/start?rd=$request_uri;
+#     }
+#
+#     # In every proxied location keep:
+#         auth_request /_auth;
+#         error_page 401 = @login;
+#         auth_request_set $auth_user $upstream_http_x_auth_request_user;
+#         auth_request_set $auth_name $upstream_http_x_auth_request_preferred_username;
+#         include /etc/nginx/snippets/email-proxy-internal-auth.conf;
+#         proxy_set_header X-Auth-User $auth_user;
+#         proxy_set_header X-Auth-Name $auth_name;
+#
+# oauth2-proxy must also serve /oauth2/* directly on the same vhost:
+#
+#     location /oauth2/ {
+#         proxy_pass http://127.0.0.1:4180;
+#         # Use $http_host, not $host: $host omits the port, which makes
+#         # oauth2-proxy build a redirect_uri without the port on any
+#         # non-standard-port vhost, and Keycloak then rejects the flow.
+#         proxy_set_header Host $http_host;
+#         proxy_set_header X-Forwarded-Proto https;
+#         proxy_set_header X-Real-IP $remote_addr;
+#     }

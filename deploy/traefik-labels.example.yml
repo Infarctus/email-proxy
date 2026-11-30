@@ -1,0 +1,65 @@
+# Traefik (v2/v3) Docker Compose example for email-proxy.
+#
+# Combines with compose.yml (requires Docker Compose >= v2.24.4 for `!override`;
+# on older Compose versions, edit `ports:` directly in compose.yml instead):
+#   docker compose -f compose.yml -f deploy/traefik-labels.example.yml up -d
+#
+# Requires an external Traefik network (here `proxy`) and either:
+#   - Option A (default below): an existing ForwardAuth middleware (Authelia / Authentik / oauth2-proxy)
+#   - Option B (commented below): Traefik BasicAuth middleware for a solo/small-team deployment
+#
+# Security note: Docker labels are visible via `docker inspect` (and Traefik's
+# API/dashboard if enabled). For stricter secret isolation, define the
+# `email-proxy-internal` middleware in a root-only Traefik dynamic file instead.
+
+services:
+  email-proxy:
+    # Remove host-port HTTP binding when Traefik reaches the container over the Docker network:
+    ports: !override
+      - "25:2525"
+    networks:
+      - proxy
+    environment:
+      # Option A (Authelia / Authentik ForwardAuth headers).
+      # IMPORTANT: Remove AUTH_USER_HEADER and AUTH_NAME_HEADER if you switch to Option B below!
+      AUTH_USER_HEADER: Remote-User
+      AUTH_NAME_HEADER: Remote-Name
+      INTERNAL_AUTH_TOKEN: "${INTERNAL_AUTH_TOKEN:?set INTERNAL_AUTH_TOKEN}"
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.email-proxy.rule=Host(`inbox.example.org`)"
+      - "traefik.http.routers.email-proxy.entrypoints=websecure"
+      - "traefik.http.routers.email-proxy.tls=true"
+      - "traefik.http.routers.email-proxy.tls.certresolver=letsencrypt"
+
+      # Point Traefik at the HTTP port (18025) and flush SSE responses immediately.
+      - "traefik.http.services.email-proxy.loadbalancer.server.port=18025"
+      - "traefik.http.services.email-proxy.loadbalancer.responseforwarding.flushinterval=-1ms"
+
+      # Strip any client-supplied identity headers BEFORE ForwardAuth runs.
+      # Ensure your ForwardAuth middleware lists both Remote-User and Remote-Name in authResponseHeaders.
+      - "traefik.http.middlewares.email-proxy-strip.headers.customrequestheaders.Remote-User="
+      - "traefik.http.middlewares.email-proxy-strip.headers.customrequestheaders.Remote-Name="
+
+      # Inject the shared gateway secret on every request to email-proxy.
+      - "traefik.http.middlewares.email-proxy-internal.headers.customrequestheaders.X-Internal-Auth=${INTERNAL_AUTH_TOKEN}"
+
+      # Option A: Chain strip -> ForwardAuth (e.g. authelia@docker or authentik@file) -> internal secret
+      - "traefik.http.routers.email-proxy.middlewares=email-proxy-strip,authelia@docker,email-proxy-internal"
+
+      # Option B (solo/small team without an IdP):
+      # 1. Remove AUTH_USER_HEADER / AUTH_NAME_HEADER from `environment:` above so email-proxy
+      #    uses its default `X-Auth-User` / `X-Auth-Name`.
+      # 2. Replace the Option A middleware lines above with these (generate htpasswd hash with
+      #    `htpasswd -nb alice password`, escaping each `$` as `$$`). Each BasicAuth username
+      #    is written into X-Auth-User by Traefik and the raw Authorization header is stripped:
+      # - "traefik.http.middlewares.email-proxy-basic.basicauth.users=alice:$$2y$$05$$..."
+      # - "traefik.http.middlewares.email-proxy-basic.basicauth.headerfield=X-Auth-User"
+      # - "traefik.http.middlewares.email-proxy-basic.basicauth.removeheader=true"
+      # - "traefik.http.middlewares.email-proxy-internal.headers.customrequestheaders.X-Auth-Name="
+      # - "traefik.http.routers.email-proxy.middlewares=email-proxy-basic,email-proxy-internal"
+
+networks:
+  proxy:
+    external: true

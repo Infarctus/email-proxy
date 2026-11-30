@@ -1,0 +1,46 @@
+services:
+  email-proxy:
+    build: .
+    # Or use the prebuilt image published on releases:
+    # image: ghcr.io/infarctus/email-proxy:latest
+    container_name: email-proxy
+    restart: unless-stopped
+    ports:
+      # Public SMTP port (host 25 -> unprivileged container port 2525)
+      - "25:2525"
+      # Loopback-only HTTP UI/API (front with nginx, Caddy, Traefik, or Tailscale)
+      - "127.0.0.1:18025:18025"
+    environment:
+      MAIL_DOMAIN: example.org
+      SMTP_HOSTNAME: mx.example.org
+      PUBLIC_ORIGIN: https://inbox.example.org
+      # Set AUTH_MODE=none ONLY on a private/trusted network (e.g. Tailscale/LAN).
+      # For public deployments, keep AUTH_MODE=header (default) and set INTERNAL_AUTH_TOKEN.
+      AUTH_MODE: header
+      # INTERNAL_AUTH_TOKEN: "<openssl rand -hex 32>"
+      # TLS_CERT_PATH: /tls/fullchain.pem
+      # TLS_KEY_PATH: /tls/privkey.pem
+    # Optional: load SMTP_RELAY_* and INTERNAL_AUTH_TOKEN from an env file
+    # env_file:
+    #   - ./relay.env
+    volumes:
+      # Named volume is automatically owned by container uid 10001.
+      # If using a host bind mount instead (e.g. ./data:/data), run `chown 10001:10001 ./data`
+      # and append `:Z` on SELinux hosts (Fedora/RHEL).
+      - email-proxy-data:/data
+      # Optional: mount Let's Encrypt certs for SMTP STARTTLS.
+      # Files must be readable by uid 10001 (e.g. `install -m 0600 -o 10001 -g 10001 ...`),
+      # append `:ro,Z` on SELinux hosts, and reload after renewal with:
+      #   docker kill -s HUP email-proxy
+      # - /etc/email-proxy/tls:/tls:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 384m
+
+volumes:
+  email-proxy-data:

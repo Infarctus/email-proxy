@@ -1,0 +1,60 @@
+# Caddy v2.8+ examples for email-proxy.
+# (On Caddy < v2.8, rename `basic_auth` to `basicauth`.)
+#
+# Caddy provisions HTTPS automatically and handles Server-Sent Events (/api/events)
+# cleanly when `flush_interval -1` is set on the reverse_proxy directive.
+#
+# Generate a shared secret and pass the same value as INTERNAL_AUTH_TOKEN to email-proxy:
+#   openssl rand -hex 32
+
+# ---------------------------------------------------------------------------
+# Option A: Solo or small team with built-in Basic Auth (no IdP required)
+# ---------------------------------------------------------------------------
+# Generate a password hash with: caddy hash-password --plaintext 'your-password'
+# Each Basic Auth username becomes an isolated email-proxy user via {http.auth.user.id}.
+inbox.example.org {
+    basic_auth {
+        alice $2a$14$replace_with_caddy_hash_password_output
+        # bob $2a$14$another_user_hash
+    }
+
+    reverse_proxy 127.0.0.1:18025 {
+        # Flush immediately so SSE live updates (/api/events) are not buffered.
+        flush_interval -1
+
+        # Strip Basic Auth credentials and overwrite identity headers so clients cannot spoof them.
+        header_up -Authorization
+        header_up X-Internal-Auth {$INTERNAL_AUTH_TOKEN}
+        header_up X-Auth-User {http.auth.user.id}
+        header_up X-Auth-Name {http.auth.user.id}
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Option B: SSO via forward_auth (Authelia, Authentik, oauth2-proxy, etc.)
+# ---------------------------------------------------------------------------
+# Example for Authelia. Set on email-proxy:
+#   AUTH_USER_HEADER=Remote-User
+#   AUTH_NAME_HEADER=Remote-Name
+#   INTERNAL_AUTH_TOKEN=<shared secret>
+#
+# Wrap in `route` so client-supplied identity headers are stripped BEFORE
+# `forward_auth` executes (by default Caddy orders `forward_auth` before
+# `request_header`).
+#
+# inbox.example.org {
+#     route {
+#         request_header -Remote-User
+#         request_header -Remote-Name
+#
+#         forward_auth authelia:9091 {
+#             uri /api/authz/forward-auth
+#             copy_headers Remote-User Remote-Name
+#         }
+#
+#         reverse_proxy email-proxy:18025 {
+#             flush_interval -1
+#             header_up X-Internal-Auth {$INTERNAL_AUTH_TOKEN}
+#         }
+#     }
+# }

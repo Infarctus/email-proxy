@@ -1,0 +1,9 @@
+module email_proxy_nginx 1.0;
+require {
+    type httpd_t;
+    attribute port_type;
+    class tcp_socket name_connect;
+}
+type email_proxy_backend_port_t;
+typeattribute email_proxy_backend_port_t port_type;
+allow httpd_t email_proxy_backend_port_t:tcp_socket name_connect;

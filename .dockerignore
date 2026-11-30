@@ -1,0 +1,12 @@
+.git
+.github
+/target
+/data
+/tls
+*.env
+*.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

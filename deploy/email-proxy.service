@@ -1,0 +1,45 @@
+[Unit]
+Description=Email Proxy disposable mail server (Rust SMTP + Web UI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=email-proxy
+Group=email-proxy
+WorkingDirectory=/var/lib/email-proxy
+UMask=0077
+Environment=RUST_LOG=info
+Environment=MAIL_DOMAIN=example.org
+Environment=SMTP_HOSTNAME=mx.example.org
+Environment=SMTP_BIND=0.0.0.0:25
+Environment=HTTP_BIND=127.0.0.1:18025
+Environment=DATA_DIR=/var/lib/email-proxy/data
+Environment=PUBLIC_ORIGIN=https://inbox.example.org
+Environment=TLS_CERT_PATH=/etc/email-proxy/tls/fullchain.pem
+Environment=TLS_KEY_PATH=/etc/email-proxy/tls/privkey.pem
+EnvironmentFile=-/etc/email-proxy/relay.env
+ExecStart=/usr/local/bin/email-proxy
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/email-proxy
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictRealtime=true
+RemoveIPC=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=4096
+MemoryHigh=192M
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target
