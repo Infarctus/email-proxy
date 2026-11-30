@@ -1,5 +1,6 @@
 .git
 .github
+/web
 /target
 /data
 /tls

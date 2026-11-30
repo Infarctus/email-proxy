@@ -13,6 +13,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install web dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck frontend
+        working-directory: web
+        run: pnpm check
+      - name: Build frontend bundle
+        working-directory: web
+        run: pnpm build
+      - name: Bundle freshness (static/app.js must match committed bundle)
+        run: git diff --exit-code -- static/app.js
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

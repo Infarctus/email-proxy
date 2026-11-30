@@ -229,6 +229,22 @@ cargo clippy --all-targets -- -D warnings # zero warnings enforced in CI
 cargo fmt --check
 ```
 
+### Frontend (dashboard)
+
+The dashboard is TypeScript under `web/`, bundled to a minified `static/app.js`
+which the server embeds at compile time (`include_str!` in `src/http.rs`). The
+bundle is committed so Rust-only builds (Docker, releases) need no Node toolchain;
+CI rebuilds it and fails if the committed bundle is stale.
+
+```sh
+cd web
+pnpm install        # pnpm 10, Node 22
+pnpm check          # tsc --noEmit (strict)
+pnpm build          # esbuild -> ../static/app.js (minified IIFE)
+```
+
+See `web/README.md` for the module layout and its import-cycle rule.
+
 ## License
 
 [MIT](LICENSE)
