@@ -3247,6 +3247,11 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
     let rec = relay_received.lock().unwrap();
     assert_eq!(rec.len(), 1);
     assert!(rec[0].contains("override@gmail.com"));
+    drop(rec);
+
+    // Relay quota is booked against the anonymous identity, not an empty owner.
+    let settings = store.get_user_settings(anon, Store::now_secs()).unwrap();
+    assert_eq!(settings.daily_relay_used, 1);
 
     let (_, msgs) = store
         .get_inbox_with_password(anon, "pwfwd", Some("s3cret!"), Store::now_secs())

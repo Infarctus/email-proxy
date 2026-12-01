@@ -615,6 +615,11 @@ async fn handle_connection(
                                     JoinSet::new();
                                 let mut store_plans: Vec<(String, DeliveryPlan)> = Vec::new();
 
+                                // Password-locked addresses carry no owner; attribute their
+                                // forwarding rate limit and relay quota to the single anonymous
+                                // identity instead of an empty user id.
+                                let fallback_owner = config.auth.anonymous_user_id.clone();
+
                                 for (raw_rcpt, plan) in planned {
                                     match plan {
                                         DeliveryPlan::Blackhole => {
@@ -634,6 +639,7 @@ async fn handle_connection(
                                             let raw_task = raw_arc.clone();
                                             let sum_task = summary.clone();
                                             let from_task = from_str.clone();
+                                            let fallback_owner = fallback_owner.clone();
                                             no_store_tasks.spawn(async move {
                                                 let DeliveryPlan::Deliver {
                                                     routed_local_part,
@@ -648,6 +654,10 @@ async fn handle_connection(
                                                 else {
                                                     return RcptDeliveryOutcome::TempFailure;
                                                 };
+
+                                                let fwd_owner = owner_id
+                                                    .clone()
+                                                    .unwrap_or_else(|| fallback_owner.clone());
 
                                                 let remaining = deadline
                                                     .saturating_duration_since(Instant::now());
@@ -665,7 +675,7 @@ async fn handle_connection(
                                                         fwd.deliver(
                                                             &st,
                                                             now,
-                                                            owner_id.as_deref().unwrap_or(""),
+                                                            fwd_owner.as_str(),
                                                             &raw_rcpt,
                                                             &from_task,
                                                             is_permanent,
@@ -836,7 +846,11 @@ async fn handle_connection(
                                                         let from_bg = from_str.clone();
                                                         let rcpt_bg = raw_rcpt.clone();
                                                         let lp_bg = routed_local_part;
-                                                        let owner_bg = owner_id.or(stored_owner);
+                                                        let owner_bg = owner_id
+                                                            .or(stored_owner)
+                                                            .unwrap_or_else(|| {
+                                                                fallback_owner.clone()
+                                                            });
                                                         tokio::spawn(async move {
                                                             let _slot = _slot;
                                                             let bg_now = Store::now_secs();
@@ -844,9 +858,7 @@ async fn handle_connection(
                                                                 .deliver(
                                                                     &st_bg,
                                                                     bg_now,
-                                                                    owner_bg
-                                                                        .as_deref()
-                                                                        .unwrap_or(""),
+                                                                    owner_bg.as_str(),
                                                                     &rcpt_bg,
                                                                     &from_bg,
                                                                     is_permanent,
