@@ -2487,7 +2487,7 @@ async fn internal_auth_token_enforcement() {
         Arc::new(AtomicBool::new(true)),
     ));
 
-    for uri in ["/", "/app.js", "/api/me"] {
+    for uri in ["/", "/app.js", "/app.css", "/api/me"] {
         let resp = app_unset
             .clone()
             .oneshot(
@@ -2519,7 +2519,7 @@ async fn internal_auth_token_enforcement() {
         Arc::new(AtomicBool::new(true)),
     ));
 
-    for uri in ["/", "/app.js", "/api/me"] {
+    for uri in ["/", "/app.js", "/app.css", "/api/me"] {
         // Missing header -> 401
         let resp_missing = app_set
             .clone()
@@ -2604,7 +2604,7 @@ async fn auth_mode_none_allows_all_requests_without_headers() {
         Arc::new(AtomicBool::new(true)),
     ));
 
-    for uri in ["/", "/app.js", "/api/me"] {
+    for uri in ["/", "/app.js", "/app.css", "/api/me"] {
         let resp = app
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())

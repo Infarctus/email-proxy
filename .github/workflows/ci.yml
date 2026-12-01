@@ -27,11 +27,11 @@ jobs:
       - name: Typecheck frontend
         working-directory: web
         run: pnpm check
-      - name: Build frontend bundle
+      - name: Build frontend assets
         working-directory: web
         run: pnpm build
-      - name: Bundle freshness (static/app.js must match committed bundle)
-        run: git diff --exit-code -- static/app.js
+      - name: Asset freshness (static/ must match committed build artifacts)
+        run: git diff --exit-code -- static/
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

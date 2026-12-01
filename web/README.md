@@ -7,17 +7,28 @@ auth-gated `/app.js` route. The CSP is `script-src 'self'`: the bundle must stay
 same-origin classic script, so the output format is IIFE with no `import`/`export`
 tokens and no globals leaking.
 
+The build emits three committed artifacts from readable sources under `src/`:
+
+- `static/app.js` — JS bundle, minified onto ONE line (template literals are
+  lowered to string concatenation via `supported: {"template-literal": false}`,
+  which makes esbuild escape every newline; no post-processing needed).
+- `static/app.css` — the dashboard stylesheet, extracted from the HTML shell,
+  minified by esbuild and served auth-gated at `/app.css` (CSP `style-src 'self'`).
+- `static/index.html` — the HTML shell, minified by html-minifier-terser
+  (collapseWhitespace + removeComments; boolean attributes like `defer`, `hidden`,
+  `checked` are preserved).
+
 ## Commands
 
 ```sh
 pnpm install   # pnpm 10 (see packageManager in package.json), Node 22
 pnpm check     # tsc --noEmit, strict mode
-pnpm build     # esbuild: bundle + minify -> ../static/app.js (deterministic output)
+pnpm build     # esbuild + html-minifier-terser -> ../static/ (deterministic output)
 ```
 
-`static/app.js` is committed. CI runs `pnpm check && pnpm build` and then
-`git diff --exit-code -- static/app.js` — if you change anything under `src/`,
-rebuild and commit the bundle together.
+All `static/` artifacts are committed. CI runs `pnpm check && pnpm build` and then
+`git diff --exit-code -- static/` — if you change anything under `src/`, rebuild and
+commit the artifacts together.
 
 ## Module layout
 
@@ -39,6 +50,8 @@ rebuild and commit the bundle together.
 | `generate.ts` | lookup, generate, permanent-slot modal wiring |
 | `events.ts` | SSE connection, debounced refresh, visibility handling |
 | `main.ts` | entry: init sequence + static wiring |
+| `index.html` | readable HTML shell (minified -> `static/index.html`) |
+| `app.css` | readable stylesheet (minified -> `static/app.css`) |
 
 ## Import-cycle rule (important)
 

@@ -27,11 +27,12 @@ use crate::store::{
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
+const APP_CSS: &str = include_str!("../static/app.css");
 const SSE_LIFETIME: Duration = Duration::from_secs(85);
 const SSE_KEEPALIVE: Duration = Duration::from_secs(25);
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 const TEST_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
-pub(crate) const DASHBOARD_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub(crate) const DASHBOARD_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailEventKind {
@@ -285,6 +286,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/app.css", get(app_css))
         .route("/api/me", get(get_me))
         .route("/api/events", get(sse_events))
         .route("/api/settings", get(get_settings).put(update_settings))
@@ -354,6 +356,27 @@ async fn app_js(State(state): State<AppState>, headers: HeaderMap) -> Response {
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn app_css(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = extract_user(&headers, &state.config) {
+        return *resp;
+    }
+    let mut resp = (StatusCode::OK, APP_CSS).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/css; charset=utf-8"),
     );
     h.insert(
         header::CACHE_CONTROL,

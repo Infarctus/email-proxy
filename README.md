@@ -231,16 +231,19 @@ cargo fmt --check
 
 ### Frontend (dashboard)
 
-The dashboard is TypeScript under `web/`, bundled to a minified `static/app.js`
-which the server embeds at compile time (`include_str!` in `src/http.rs`). The
-bundle is committed so Rust-only builds (Docker, releases) need no Node toolchain;
-CI rebuilds it and fails if the committed bundle is stale.
+The dashboard is TypeScript under `web/`, bundled to a minified single-line
+`static/app.js` which the server embeds at compile time (`include_str!` in
+`src/http.rs`). The CSS lives in its own minified `static/app.css` (served at
+`/app.css`) and the HTML shell `static/index.html` is minified as well; readable
+sources are `web/src/index.html` and `web/src/app.css`. All build artifacts are
+committed so Rust-only builds (Docker, releases) need no Node toolchain; CI
+rebuilds them and fails if a committed asset is stale.
 
 ```sh
 cd web
 pnpm install        # pnpm 10, Node 22
 pnpm check          # tsc --noEmit (strict)
-pnpm build          # esbuild -> ../static/app.js (minified IIFE)
+pnpm build          # esbuild + html-minifier-terser -> ../static/ (minified)
 ```
 
 See `web/README.md` for the module layout and its import-cycle rule.
