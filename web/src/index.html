@@ -16,7 +16,7 @@
   </div>
   <div class="topbar-right">
 
-    <button type="button" class="small" id="open-settings-btn">Forwarding settings</button>
+    <button type="button" class="small" id="open-settings-btn" hidden>Forwarding settings</button>
     <span class="user-pill"><span class="dot"></span><span id="user-name">Loading…</span></span>
   </div>
 </header>
@@ -72,7 +72,7 @@
   <main class="main" id="main-pane">
     <div class="empty">
       <strong id="intro-title">Select an address, create one of your <span class="js-perm-max">5</span> permanent slots, or open any @<span class="js-domain">example.org</span> inbox.</strong>
-      <span>Permanent addresses: <span class="js-perm-unread">7</span>d unread / <span class="js-perm-read">24</span>h read. Temporary addresses: <span class="js-temp-unread">24</span>h unread / <span class="js-temp-read">4</span>h read. When forwarding is enabled, choose per address between forward &amp; delete (no copy) or forward &amp; keep copy.</span>
+      <span>Permanent addresses: <span class="js-perm-unread">7</span>d unread / <span class="js-perm-read">24</span>h read. Temporary addresses: <span class="js-temp-unread">24</span>h unread / <span class="js-temp-read">4</span>h read.<span id="intro-forwarding-hint" hidden> When forwarding is enabled, choose per address between forward &amp; delete (no copy) or forward &amp; keep copy.</span></span>
     </div>
   </main>
 </div>
@@ -86,19 +86,19 @@
   <form id="settings-form">
     <div class="modal-body">
       <div class="hint">Configure your default forwarding destinations. You can toggle forwarding independently on each permanent or temporary locked mailbox (and optionally override per address).</div>
-      <div class="note-warn" id="relay-warning" hidden>
-        Outbound SMTP relay is not configured on the server yet (Discord webhooks work immediately; configure the <code>SMTP_RELAY_*</code> environment variables to enable email delivery).
-      </div>
-      <div class="field-col">
+      <div id="settings-email-section" class="field-col">
+        <div class="note-warn" id="relay-warning" hidden></div>
         <label for="set-email">Default forwarding email address</label>
+        <span class="hint" id="saved-email-status">No default forwarding email configured.</span>
         <div class="field-row">
           <input id="set-email" type="email" placeholder="you@example.com" autocomplete="off">
+          <button type="button" class="small" id="resend-email-btn" hidden>Resend confirmation</button>
           <button type="button" class="small" id="test-email-btn">Test</button>
           <button type="button" class="small danger" id="clear-email-btn">Clear</button>
         </div>
         <span class="hint" id="relay-quota-hint"></span>
       </div>
-      <div class="field-col">
+      <div id="settings-webhook-section" class="field-col">
         <label for="set-webhook">Default Discord webhook URL</label>
         <span class="hint" id="saved-webhook-status">No webhook configured.</span>
         <div class="field-row">

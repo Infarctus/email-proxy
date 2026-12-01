@@ -86,3 +86,7 @@
 #         proxy_set_header X-Forwarded-Proto https;
 #         proxy_set_header X-Real-IP $remote_addr;
 #     }
+#
+# Keep `location = /forward/verify` from deploy/email-proxy.conf unauthenticated
+# (no auth_request) if email forwarding is enabled, so external recipients can
+# confirm or permanently refuse forwarding without a Keycloak login.

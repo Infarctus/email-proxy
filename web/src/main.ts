@@ -14,7 +14,8 @@ initVisibilityWatcher();
 async function init(): Promise<void> {
   try {
     await loadMe();
-    await Promise.all([loadSettings(), loadAddresses()]);
+    const anyFwd = !!(state.me && (state.me.email_forwarding_enabled || state.me.discord_forwarding_enabled));
+    await Promise.all([anyFwd ? loadSettings() : Promise.resolve(), loadAddresses()]);
     const hash = decodeURIComponent(location.hash.replace(/^#/, ''));
     if (hash) {
       await openInbox(hash);

@@ -203,7 +203,11 @@ pub struct Config {
     pub max_sse_per_user: usize,
     pub max_password_concurrency: usize,
 
-    // Forwarding limits & outbound SMTP relay
+    // Forwarding feature toggles, verification & outbound SMTP relay
+    pub enable_email_forwarding: bool,
+    pub enable_discord_forwarding: bool,
+    pub verify_token_ttl_secs: i64,
+    pub max_verify_emails_per_user_per_day: usize,
     pub max_forward_bytes: usize,
     pub max_forward_inflight_bytes: usize,
     pub max_relay_emails_per_user_per_day: usize,
@@ -233,7 +237,13 @@ impl Config {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
-        let smtp_relay = Self::relay_from_env(&mail_domain);
+        let enable_email_forwarding = env_bool_default("ENABLE_EMAIL_FORWARDING", true);
+        let enable_discord_forwarding = env_bool_default("ENABLE_DISCORD_FORWARDING", true);
+        let smtp_relay = if enable_email_forwarding {
+            Self::relay_from_env(&mail_domain)
+        } else {
+            None
+        };
         let auth = AuthConfig::from_env();
 
         let cfg = Self {
@@ -270,6 +280,10 @@ impl Config {
             max_msgs_per_ip_per_min: env_usize("MAX_MSGS_PER_IP_PER_MIN", 30),
             max_sse_per_user: env_usize("MAX_SSE_PER_USER", 8),
             max_password_concurrency: env_usize("MAX_PASSWORD_CONCURRENCY", 4),
+            enable_email_forwarding,
+            enable_discord_forwarding,
+            verify_token_ttl_secs: env_i64("VERIFY_TOKEN_TTL_SECS", 24 * 3600),
+            max_verify_emails_per_user_per_day: env_usize("MAX_VERIFY_EMAILS_PER_DAY", 10),
             max_forward_bytes: env_usize("MAX_FORWARD_BYTES", 5 * 1024 * 1024),
             max_forward_inflight_bytes: env_usize("MAX_FORWARD_INFLIGHT_BYTES", 64 * 1024 * 1024),
             max_relay_emails_per_user_per_day: env_usize("MAX_RELAY_EMAILS_PER_DAY", 100),
@@ -317,6 +331,14 @@ impl Config {
             .unwrap_or_else(|| format!("forward@{}", self.mail_domain))
     }
 
+    pub fn any_forwarding_enabled(&self) -> bool {
+        self.enable_email_forwarding || self.enable_discord_forwarding
+    }
+
+    pub fn is_relay_active(&self) -> bool {
+        self.enable_email_forwarding && self.smtp_relay.is_some()
+    }
+
     pub fn permanent_slots_enabled(&self) -> bool {
         // Permanent slots are meaningless without per-user identities:
         // with AUTH_MODE=none everyone shares one anonymous identity.
@@ -324,6 +346,9 @@ impl Config {
     }
 
     pub fn relay_from_local_part_on_domain(&self) -> Option<String> {
+        if !self.enable_email_forwarding {
+            return None;
+        }
         let relay = self.smtp_relay.as_ref()?;
         let (lp, dom) = relay.from.trim().rsplit_once('@')?;
         if dom.eq_ignore_ascii_case(&self.mail_domain) {
@@ -349,6 +374,18 @@ impl Config {
         }
         if !is_valid_dns_name(&self.smtp_hostname) {
             return Err(format!("invalid SMTP_HOSTNAME '{}'", self.smtp_hostname));
+        }
+        let origin = self.public_origin.trim();
+        if (!origin.starts_with("https://") && !origin.starts_with("http://"))
+            || origin.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!(
+                "invalid PUBLIC_ORIGIN '{}': must start with https:// or http:// with no whitespace",
+                self.public_origin
+            ));
+        }
+        if self.verify_token_ttl_secs <= 0 {
+            return Err("VERIFY_TOKEN_TTL_SECS must be positive".to_string());
         }
         if self.unread_ttl_secs <= 0 || self.read_ttl_secs <= 0 {
             return Err("UNREAD_TTL_SECS and READ_TTL_SECS must be positive".to_string());
@@ -408,7 +445,9 @@ impl Config {
         {
             return Err("invalid forwarding byte limits".to_string());
         }
-        if let Some(relay) = &self.smtp_relay {
+        if self.enable_email_forwarding
+            && let Some(relay) = &self.smtp_relay
+        {
             if !is_valid_dns_name(&relay.host.to_ascii_lowercase()) {
                 return Err(format!("invalid SMTP_RELAY_HOST '{}'", relay.host));
             }
@@ -498,4 +537,17 @@ fn env_usize(key: &str, default: usize) -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+fn env_bool_default(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => {
+                panic!("invalid {key} '{other}': expected true/false (or 1/0, yes/no, on/off)")
+            }
+        },
+        _ => default,
+    }
 }

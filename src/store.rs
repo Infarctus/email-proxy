@@ -8,10 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use rand::Rng;
+use rand::{Rng, RngCore};
+use ring::digest;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use uuid::Uuid;
@@ -33,6 +36,8 @@ type ForwardPlanRow = (
 type ForwardSettingsRow = (
     i64,            // address id
     Option<String>, // owner_id
+    i64,            // forward_email_enabled
+    i64,            // forward_webhook_enabled
     i64,            // forward_keep_copy
     Option<String>, // forward_email_override
     Option<String>, // forward_webhook_override
@@ -96,7 +101,10 @@ type MessageOwnerRow = (
     Option<String>, // address lock_password_hash (AUTH_MODE=none password locks)
 );
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
+const VERIFY_RESEND_COOLDOWN_SECS: i64 = 60;
+const VERIFY_TOKEN_BYTES: usize = 32;
+pub const VERIFY_TOKEN_STR_LEN: usize = 43;
 const RESERVED_LOCAL_PARTS: &[&str] = &[
     "postmaster",
     "abuse",
@@ -124,6 +132,9 @@ pub enum StoreError {
     PermanentDisabled,
     PasswordRequired,
     WrongPassword,
+    EmailNotVerified,
+    VerifyCooldown(i64),
+    VerifyLimitReached,
     Internal(String),
     StorageFull,
     Io(std::io::Error),
@@ -197,6 +208,15 @@ impl std::fmt::Display for StoreError {
             }
             Self::PasswordRequired => write!(f, "Password required"),
             Self::WrongPassword => write!(f, "Incorrect password"),
+            Self::EmailNotVerified => write!(
+                f,
+                "Forwarding email address is not confirmed yet. Check the recipient inbox for the confirmation link"
+            ),
+            Self::VerifyCooldown(wait) => write!(
+                f,
+                "Please wait {wait}s before requesting another confirmation email for this address"
+            ),
+            Self::VerifyLimitReached => write!(f, "Daily confirmation email limit reached"),
             Self::Internal(msg) => write!(f, "Internal error: {msg}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Db(e) => write!(f, "Database error: {e}"),
@@ -238,6 +258,7 @@ pub struct AddressView {
     pub forward_webhook_override_set: bool,
     pub forward_webhook_override_masked: Option<String>,
     pub effective_forward_email: Option<String>,
+    pub effective_forward_email_verified: bool,
     pub effective_forward_webhook_set: bool,
     pub effective_forward_webhook_masked: Option<String>,
     pub last_forward_at: Option<i64>,
@@ -247,6 +268,7 @@ pub struct AddressView {
 #[derive(Debug, Clone, Serialize)]
 pub struct UserSettingsView {
     pub default_forward_email: Option<String>,
+    pub default_forward_email_verified: bool,
     pub default_forward_webhook_set: bool,
     pub default_forward_webhook_masked: Option<String>,
     pub smtp_relay_configured: bool,
@@ -257,13 +279,37 @@ pub struct UserSettingsView {
 
 #[derive(Debug, Clone)]
 pub struct ForwardingPatch {
-    pub forward_email_enabled: bool,
-    pub forward_webhook_enabled: bool,
+    pub forward_email_enabled: Option<bool>,
+    pub forward_webhook_enabled: Option<bool>,
     pub forward_keep_copy: Option<bool>,
     pub forward_email_override: Option<String>,
     pub clear_email_override: bool,
     pub forward_webhook_override: Option<String>,
     pub clear_webhook_override: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum VerifyPrep {
+    AlreadyVerified,
+    SuppressedRefused,
+    SendToken {
+        token: String,
+        token_hash: String,
+        email_display: String,
+        day_key: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingVerificationInfo {
+    pub email_display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyDecisionOutcome {
+    Confirmed { email_display: String },
+    Refused { email_display: String },
+    InvalidOrExpired,
 }
 
 #[derive(Debug, Clone)]
@@ -696,6 +742,33 @@ impl Store {
                     PRIMARY KEY (user_id, day_key)
                 );
 
+                CREATE TABLE forward_email_verifications (
+                    user_id TEXT NOT NULL,
+                    email_canonical TEXT NOT NULL,
+                    email_display TEXT NOT NULL,
+                    verified_at INTEGER,
+                    token_hash TEXT UNIQUE,
+                    token_created_at INTEGER,
+                    token_expires_at INTEGER,
+                    PRIMARY KEY (user_id, email_canonical)
+                );
+                CREATE INDEX idx_fev_token_hash
+                    ON forward_email_verifications(token_hash) WHERE token_hash IS NOT NULL;
+                CREATE INDEX idx_fev_expires
+                    ON forward_email_verifications(token_expires_at) WHERE verified_at IS NULL;
+
+                CREATE TABLE forward_email_refusals (
+                    email_canonical TEXT PRIMARY KEY,
+                    refused_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE user_verify_usage (
+                    user_id TEXT NOT NULL,
+                    day_key INTEGER NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (user_id, day_key)
+                );
+
                 CREATE TABLE storage_stats (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     msg_count INTEGER NOT NULL,
@@ -869,9 +942,9 @@ impl Store {
                      UPDATE addresses SET forward_keep_copy = 1 WHERE is_permanent = 0;",
                 )?;
             }
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", 3)?;
             tx.commit()?;
-            tracing::info!("Migrated database schema to v{SCHEMA_VERSION}");
+            tracing::info!("Migrated database schema to v3");
         }
 
         if user_version < 4 {
@@ -905,15 +978,56 @@ impl Store {
                 END;
                 ",
             )?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", 4)?;
             tx.commit()?;
-            tracing::info!("Migrated database schema to v{SCHEMA_VERSION}");
+            tracing::info!("Migrated database schema to v4");
         }
 
         if user_version < 5 {
             // Password-locked addresses for unauthenticated (AUTH_MODE=none) deployments.
+            let addr_cols = Self::table_columns(conn, "addresses")?;
             let tx = conn.transaction()?;
-            tx.execute_batch("ALTER TABLE addresses ADD COLUMN lock_password_hash TEXT;")?;
+            if !addr_cols.contains("lock_password_hash") {
+                tx.execute_batch("ALTER TABLE addresses ADD COLUMN lock_password_hash TEXT;")?;
+            }
+            tx.pragma_update(None, "user_version", 5)?;
+            tx.commit()?;
+            tracing::info!("Migrated database schema to v5");
+        }
+
+        if user_version < 6 {
+            // Per-account email forwarding opt-in verification and global permanent refusals.
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS forward_email_verifications (
+                    user_id TEXT NOT NULL,
+                    email_canonical TEXT NOT NULL,
+                    email_display TEXT NOT NULL,
+                    verified_at INTEGER,
+                    token_hash TEXT UNIQUE,
+                    token_created_at INTEGER,
+                    token_expires_at INTEGER,
+                    PRIMARY KEY (user_id, email_canonical)
+                );
+                CREATE INDEX IF NOT EXISTS idx_fev_token_hash
+                    ON forward_email_verifications(token_hash) WHERE token_hash IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_fev_expires
+                    ON forward_email_verifications(token_expires_at) WHERE verified_at IS NULL;
+
+                CREATE TABLE IF NOT EXISTS forward_email_refusals (
+                    email_canonical TEXT PRIMARY KEY,
+                    refused_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_verify_usage (
+                    user_id TEXT NOT NULL,
+                    day_key INTEGER NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (user_id, day_key)
+                );
+                ",
+            )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             tracing::info!("Migrated database schema to v{SCHEMA_VERSION}");
@@ -1360,6 +1474,417 @@ impl Store {
         Ok(count.max(0) as usize)
     }
 
+    // ---- Email Forwarding Verification & Permanent Refusals ----
+
+    pub fn canonical_email(email: &str) -> String {
+        email.trim().to_ascii_lowercase()
+    }
+
+    pub fn is_valid_verify_token_format(token: &str) -> bool {
+        token.len() == VERIFY_TOKEN_STR_LEN
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+
+    fn generate_verify_token() -> String {
+        let mut bytes = [0u8; VERIFY_TOKEN_BYTES];
+        rand::rng().fill_bytes(&mut bytes);
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn hash_verify_token(token: &str) -> String {
+        let digest = digest::digest(&digest::SHA256, token.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for b in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
+    fn is_email_refused_conn(
+        conn: &Connection,
+        email_canonical: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM forward_email_refusals WHERE email_canonical = ?1",
+                params![email_canonical],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    fn is_email_verified_for_user_conn(
+        conn: &Connection,
+        user_id: &str,
+        email: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let canonical = Self::canonical_email(email);
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1
+                 FROM forward_email_verifications v
+                 LEFT JOIN forward_email_refusals r ON r.email_canonical = v.email_canonical
+                 WHERE v.user_id = ?1
+                   AND v.email_canonical = ?2
+                   AND v.verified_at IS NOT NULL
+                   AND r.email_canonical IS NULL",
+                params![user_id, canonical],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    fn load_verified_emails_conn(
+        conn: &Connection,
+        user_id: &str,
+    ) -> Result<HashSet<String>, rusqlite::Error> {
+        let mut stmt = conn.prepare(
+            "SELECT v.email_canonical
+             FROM forward_email_verifications v
+             LEFT JOIN forward_email_refusals r ON r.email_canonical = v.email_canonical
+             WHERE v.user_id = ?1
+               AND v.verified_at IS NOT NULL
+               AND r.email_canonical IS NULL",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    pub fn is_email_verified_for_user(
+        &self,
+        user_id: &str,
+        email: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock_conn();
+        Ok(Self::is_email_verified_for_user_conn(
+            &conn, user_id, email,
+        )?)
+    }
+
+    pub fn is_user_configured_forward_email(
+        &self,
+        user_id: &str,
+        raw_email: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let valid = Self::validate_forward_email(raw_email, &self.config.mail_domain)?;
+        let canonical = Self::canonical_email(&valid);
+        let conn = self.lock_conn();
+        let from_default: Option<String> = conn
+            .query_row(
+                "SELECT default_forward_email
+                 FROM user_settings
+                 WHERE user_id = ?1
+                   AND default_forward_email IS NOT NULL
+                   AND LOWER(default_forward_email) = ?2",
+                params![user_id, canonical],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if from_default.is_some() {
+            return Ok(from_default);
+        }
+        let from_override: Option<String> = if self.config.auth.mode
+            == crate::config::AuthMode::None
+            && user_id == self.config.auth.anonymous_user_id
+        {
+            conn.query_row(
+                "SELECT forward_email_override
+                 FROM addresses
+                 WHERE (owner_id = ?1 OR (owner_id IS NULL AND lock_password_hash IS NOT NULL))
+                   AND forward_email_override IS NOT NULL
+                   AND LOWER(forward_email_override) = ?2
+                 LIMIT 1",
+                params![user_id, canonical],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT forward_email_override
+                 FROM addresses
+                 WHERE owner_id = ?1
+                   AND forward_email_override IS NOT NULL
+                   AND LOWER(forward_email_override) = ?2
+                 LIMIT 1",
+                params![user_id, canonical],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        Ok(from_override)
+    }
+
+    /// Prepare a per-account verification token for `raw_email`.
+    /// Enforces cooldown and daily cap BEFORE checking global refusals so
+    /// refused addresses cannot be distinguished from pending ones.
+    pub fn prepare_email_verification(
+        &self,
+        user_id: &str,
+        raw_email: &str,
+        now: i64,
+    ) -> Result<VerifyPrep, StoreError> {
+        let email_display = Self::validate_forward_email(raw_email, &self.config.mail_domain)?;
+        let canonical = Self::canonical_email(&email_display);
+        let day_key = Self::day_key(now);
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+
+        let existing: Option<(Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT verified_at, token_created_at
+                 FROM forward_email_verifications
+                 WHERE user_id = ?1 AND email_canonical = ?2",
+                params![user_id, canonical],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let refused = Self::is_email_refused_conn(&tx, &canonical)?;
+
+        if let Some((Some(_), _)) = existing
+            && !refused
+        {
+            tx.commit()?;
+            return Ok(VerifyPrep::AlreadyVerified);
+        }
+
+        if let Some((_, Some(created_at))) = existing {
+            let elapsed = now.saturating_sub(created_at);
+            if elapsed < VERIFY_RESEND_COOLDOWN_SECS {
+                let wait = (VERIFY_RESEND_COOLDOWN_SECS - elapsed).max(1);
+                tx.commit()?;
+                return Err(StoreError::VerifyCooldown(wait));
+            }
+        }
+
+        let used: i64 = tx
+            .query_row(
+                "SELECT count FROM user_verify_usage WHERE user_id = ?1 AND day_key = ?2",
+                params![user_id, day_key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if used as usize >= self.config.max_verify_emails_per_user_per_day {
+            tx.commit()?;
+            return Err(StoreError::VerifyLimitReached);
+        }
+
+        tx.execute(
+            "INSERT INTO user_verify_usage (user_id, day_key, count)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(user_id, day_key) DO UPDATE SET count = count + 1",
+            params![user_id, day_key],
+        )?;
+
+        if refused {
+            // Record cooldown timestamp identically to a real send without creating a usable token.
+            tx.execute(
+                "INSERT INTO forward_email_verifications
+                    (user_id, email_canonical, email_display, verified_at, token_hash, token_created_at, token_expires_at)
+                 VALUES (?1, ?2, ?3, NULL, NULL, ?4, NULL)
+                 ON CONFLICT(user_id, email_canonical) DO UPDATE SET
+                    email_display = excluded.email_display,
+                    verified_at = NULL,
+                    token_hash = NULL,
+                    token_created_at = excluded.token_created_at,
+                    token_expires_at = NULL",
+                params![user_id, canonical, email_display, now],
+            )?;
+            tx.commit()?;
+            return Ok(VerifyPrep::SuppressedRefused);
+        }
+
+        let token = Self::generate_verify_token();
+        let token_hash = Self::hash_verify_token(&token);
+        let expires_at = now.saturating_add(self.config.verify_token_ttl_secs);
+
+        tx.execute(
+            "INSERT INTO forward_email_verifications
+                (user_id, email_canonical, email_display, verified_at, token_hash, token_created_at, token_expires_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)
+             ON CONFLICT(user_id, email_canonical) DO UPDATE SET
+                email_display = excluded.email_display,
+                verified_at = NULL,
+                token_hash = excluded.token_hash,
+                token_created_at = excluded.token_created_at,
+                token_expires_at = excluded.token_expires_at",
+            params![user_id, canonical, email_display, token_hash, now, expires_at],
+        )?;
+        tx.commit()?;
+
+        Ok(VerifyPrep::SendToken {
+            token,
+            token_hash,
+            email_display,
+            day_key,
+        })
+    }
+
+    /// Roll back a failed background confirmation send without clobbering any newer token.
+    pub fn rollback_verify_send(&self, user_id: &str, token_hash: &str, day_key: i64) {
+        let mut conn = self.lock_conn();
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+        let _ = tx.execute(
+            "UPDATE user_verify_usage
+             SET count = MAX(count - 1, 0)
+             WHERE user_id = ?1 AND day_key = ?2",
+            params![user_id, day_key],
+        );
+        let _ = tx.execute(
+            "DELETE FROM user_verify_usage
+             WHERE user_id = ?1 AND day_key = ?2 AND count <= 0",
+            params![user_id, day_key],
+        );
+        let _ = tx.execute(
+            "UPDATE forward_email_verifications
+             SET token_hash = NULL, token_created_at = NULL, token_expires_at = NULL
+             WHERE user_id = ?1 AND token_hash = ?2 AND verified_at IS NULL",
+            params![user_id, token_hash],
+        );
+        let _ = tx.commit();
+    }
+
+    pub fn lookup_verification_token(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<PendingVerificationInfo>, StoreError> {
+        if !Self::is_valid_verify_token_format(token) {
+            return Ok(None);
+        }
+        let token_hash = Self::hash_verify_token(token);
+        let conn = self.lock_conn();
+        let email_display: Option<String> = conn
+            .query_row(
+                "SELECT v.email_display
+                 FROM forward_email_verifications v
+                 LEFT JOIN forward_email_refusals r ON r.email_canonical = v.email_canonical
+                 WHERE v.token_hash = ?1
+                   AND v.verified_at IS NULL
+                   AND v.token_expires_at > ?2
+                   AND r.email_canonical IS NULL",
+                params![token_hash, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(email_display.map(|email_display| PendingVerificationInfo { email_display }))
+    }
+
+    pub fn confirm_verification_token(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> Result<VerifyDecisionOutcome, StoreError> {
+        if !Self::is_valid_verify_token_format(token) {
+            return Ok(VerifyDecisionOutcome::InvalidOrExpired);
+        }
+        let token_hash = Self::hash_verify_token(token);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT v.user_id, v.email_canonical, v.email_display
+                 FROM forward_email_verifications v
+                 LEFT JOIN forward_email_refusals r ON r.email_canonical = v.email_canonical
+                 WHERE v.token_hash = ?1
+                   AND v.verified_at IS NULL
+                   AND v.token_expires_at > ?2
+                   AND r.email_canonical IS NULL",
+                params![token_hash, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((user_id, email_canonical, email_display)) = row else {
+            tx.commit()?;
+            return Ok(VerifyDecisionOutcome::InvalidOrExpired);
+        };
+
+        tx.execute(
+            "UPDATE forward_email_verifications
+             SET verified_at = ?1, token_hash = NULL, token_expires_at = NULL
+             WHERE user_id = ?2 AND email_canonical = ?3",
+            params![now, user_id, email_canonical],
+        )?;
+        tx.commit()?;
+        Ok(VerifyDecisionOutcome::Confirmed { email_display })
+    }
+
+    pub fn refuse_verification_token(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> Result<VerifyDecisionOutcome, StoreError> {
+        if !Self::is_valid_verify_token_format(token) {
+            return Ok(VerifyDecisionOutcome::InvalidOrExpired);
+        }
+        let token_hash = Self::hash_verify_token(token);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT email_canonical, email_display
+                 FROM forward_email_verifications
+                 WHERE token_hash = ?1
+                   AND verified_at IS NULL
+                   AND token_expires_at > ?2",
+                params![token_hash, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((email_canonical, email_display)) = row else {
+            tx.commit()?;
+            return Ok(VerifyDecisionOutcome::InvalidOrExpired);
+        };
+
+        tx.execute(
+            "INSERT INTO forward_email_refusals (email_canonical, refused_at)
+             VALUES (?1, ?2)
+             ON CONFLICT(email_canonical) DO NOTHING",
+            params![email_canonical, now],
+        )?;
+        tx.execute(
+            "DELETE FROM forward_email_verifications WHERE email_canonical = ?1",
+            params![email_canonical],
+        )?;
+        tx.execute(
+            "UPDATE addresses
+             SET forward_email_enabled = 0
+             WHERE LOWER(forward_email_override) = ?1
+                OR (
+                    forward_email_override IS NULL
+                    AND (
+                        owner_id IN (
+                            SELECT user_id FROM user_settings WHERE LOWER(default_forward_email) = ?1
+                        )
+                        OR (
+                            owner_id IS NULL
+                            AND lock_password_hash IS NOT NULL
+                            AND EXISTS (
+                                SELECT 1 FROM user_settings
+                                WHERE user_id = ?2 AND LOWER(default_forward_email) = ?1
+                            )
+                        )
+                    )
+                )",
+            params![email_canonical, self.config.auth.anonymous_user_id],
+        )?;
+        tx.commit()?;
+        Ok(VerifyDecisionOutcome::Refused { email_display })
+    }
+
     // ---- User Settings ----
 
     pub fn get_user_settings(
@@ -1368,16 +1893,43 @@ impl Store {
         now: i64,
     ) -> Result<UserSettingsView, StoreError> {
         let conn = self.lock_conn();
-        let (email, webhook) = Self::load_user_defaults_conn(&conn, user_id)?;
-        let daily_relay_used = Self::daily_relay_used_conn(&conn, user_id, now)?;
+        let (raw_email, raw_webhook) = Self::load_user_defaults_conn(&conn, user_id)?;
+        let email = if self.config.enable_email_forwarding {
+            raw_email
+        } else {
+            None
+        };
+        let default_forward_email_verified = match &email {
+            Some(e) => Self::is_email_verified_for_user_conn(&conn, user_id, e)?,
+            None => false,
+        };
+        let webhook = if self.config.enable_discord_forwarding {
+            raw_webhook
+        } else {
+            None
+        };
+        let daily_relay_used = if self.config.enable_email_forwarding {
+            Self::daily_relay_used_conn(&conn, user_id, now)?
+        } else {
+            0
+        };
         Ok(UserSettingsView {
             default_forward_email: email,
+            default_forward_email_verified,
             default_forward_webhook_set: webhook.is_some(),
             default_forward_webhook_masked: webhook.as_deref().map(Self::mask_discord_webhook),
-            smtp_relay_configured: self.config.smtp_relay.is_some(),
-            relay_from: self.config.default_relay_from(),
+            smtp_relay_configured: self.config.is_relay_active(),
+            relay_from: if self.config.enable_email_forwarding {
+                self.config.default_relay_from()
+            } else {
+                String::new()
+            },
             daily_relay_used,
-            daily_relay_limit: self.config.max_relay_emails_per_user_per_day,
+            daily_relay_limit: if self.config.enable_email_forwarding {
+                self.config.max_relay_emails_per_user_per_day
+            } else {
+                0
+            },
         })
     }
 
@@ -1389,6 +1941,7 @@ impl Store {
         Ok(Self::load_user_defaults_conn(&conn, user_id)?)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update_user_settings(
         &self,
         user_id: &str,
@@ -1398,6 +1951,29 @@ impl Store {
         clear_webhook: bool,
         now: i64,
     ) -> Result<UserSettingsView, StoreError> {
+        let (view, _) = self.update_user_settings_tracking(
+            user_id,
+            default_email,
+            clear_email,
+            default_webhook,
+            clear_webhook,
+            now,
+        )?;
+        Ok(view)
+    }
+
+    /// Updates user settings and returns `(view, email_needing_verification)`, where
+    /// `email_needing_verification` is `Some(email)` only when `default_forward_email`
+    /// changed to a new canonical address that is not yet verified for `user_id`.
+    pub fn update_user_settings_tracking(
+        &self,
+        user_id: &str,
+        default_email: Option<String>,
+        clear_email: bool,
+        default_webhook: Option<String>,
+        clear_webhook: bool,
+        now: i64,
+    ) -> Result<(UserSettingsView, Option<String>), StoreError> {
         let validated_email = match (clear_email, default_email) {
             (true, _) => Some(None),
             (false, Some(raw)) if !raw.trim().is_empty() => Some(Some(
@@ -1414,12 +1990,14 @@ impl Store {
             _ => None, // null/empty without clear_webhook = unchanged!
         };
 
-        {
+        let email_needing_verification = {
             let mut conn = self.lock_conn();
             let tx = conn.transaction()?;
             let (cur_email, cur_webhook) = Self::load_user_defaults_tx(&tx, user_id)?;
+            let prev_canonical = cur_email.as_deref().map(Self::canonical_email);
             let next_email = validated_email.unwrap_or(cur_email);
             let next_webhook = validated_webhook.unwrap_or(cur_webhook);
+            let next_canonical = next_email.as_deref().map(Self::canonical_email);
 
             tx.execute(
                 "INSERT INTO user_settings (user_id, default_forward_email, default_forward_webhook, updated_at)
@@ -1430,10 +2008,46 @@ impl Store {
                    updated_at = excluded.updated_at",
                 params![user_id, next_email, next_webhook, now],
             )?;
-            tx.commit()?;
-        }
 
-        self.get_user_settings(user_id, now)
+            let mut need_verify = None;
+            let email_changed = next_canonical != prev_canonical;
+            let mut reset_default_email_addrs = false;
+            if clear_email {
+                reset_default_email_addrs = true;
+            } else if email_changed && let Some(ref e) = next_email {
+                let verified = Self::is_email_verified_for_user_conn(&tx, user_id, e)?;
+                if !verified {
+                    reset_default_email_addrs = true;
+                    need_verify = Some(e.clone());
+                }
+            }
+            if reset_default_email_addrs {
+                if self.config.auth.mode == crate::config::AuthMode::None
+                    && user_id == self.config.auth.anonymous_user_id
+                {
+                    tx.execute(
+                        "UPDATE addresses
+                         SET forward_email_enabled = 0
+                         WHERE (owner_id = ?1 OR (owner_id IS NULL AND lock_password_hash IS NOT NULL))
+                           AND forward_email_override IS NULL",
+                        params![user_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE addresses
+                         SET forward_email_enabled = 0
+                         WHERE owner_id = ?1 AND forward_email_override IS NULL",
+                        params![user_id],
+                    )?;
+                }
+            }
+
+            tx.commit()?;
+            need_verify
+        };
+
+        let view = self.get_user_settings(user_id, now)?;
+        Ok((view, email_needing_verification))
     }
 
     // ---- Delivery Routing Snapshot (No Mutex Held Across Network I/O!) ----
@@ -1523,15 +2137,37 @@ impl Store {
                     lock_hash,
                 )) if owner_id.is_some() || lock_hash.is_some() => {
                     let is_permanent = is_perm_i != 0;
-                    let forward_email_enabled = fwd_email_i != 0;
-                    let forward_webhook_enabled = fwd_webhook_i != 0;
+                    let mut forward_email_enabled =
+                        fwd_email_i != 0 && self.config.enable_email_forwarding;
+                    let forward_webhook_enabled =
+                        fwd_webhook_i != 0 && self.config.enable_discord_forwarding;
                     let forward_keep_copy = fwd_keep_copy_i != 0;
                     let defaults_user = owner_id
                         .as_deref()
                         .unwrap_or(self.config.auth.anonymous_user_id.as_str());
                     let (def_email, def_webhook) = Self::load_user_defaults_tx(&tx, defaults_user)?;
-                    let forward_email_target = email_ov.or(def_email);
-                    let forward_webhook_target = webhook_ov.or(def_webhook);
+                    let mut forward_email_target = if self.config.enable_email_forwarding {
+                        email_ov.or(def_email)
+                    } else {
+                        None
+                    };
+                    if forward_email_enabled {
+                        let verified = match forward_email_target.as_deref() {
+                            Some(target) => {
+                                Self::is_email_verified_for_user_conn(&tx, defaults_user, target)?
+                            }
+                            None => false,
+                        };
+                        if !verified {
+                            forward_email_enabled = false;
+                            forward_email_target = None;
+                        }
+                    }
+                    let forward_webhook_target = if self.config.enable_discord_forwarding {
+                        webhook_ov.or(def_webhook)
+                    } else {
+                        None
+                    };
                     let no_store =
                         (forward_email_enabled || forward_webhook_enabled) && !forward_keep_copy;
 
@@ -1850,22 +2486,35 @@ impl Store {
         forward_webhook_override: Option<String>,
         user_default_email: Option<&str>,
         user_default_webhook: Option<&str>,
+        effective_email_verified: bool,
         last_forward_at: Option<i64>,
         last_forward_error: Option<String>,
     ) -> AddressView {
-        let effective_email = if owned_by_me {
+        let email_feature = self.config.enable_email_forwarding;
+        let discord_feature = self.config.enable_discord_forwarding;
+        let any_feature = self.config.any_forwarding_enabled();
+
+        let email_override = if owned_by_me && email_feature {
             forward_email_override
+        } else {
+            None
+        };
+        let effective_email = if owned_by_me && email_feature {
+            email_override
                 .clone()
                 .or_else(|| user_default_email.map(str::to_string))
         } else {
             None
         };
-        let effective_webhook_raw = if owned_by_me {
+        let eff_email_verified =
+            owned_by_me && email_feature && effective_email.is_some() && effective_email_verified;
+
+        let effective_webhook_raw = if owned_by_me && discord_feature {
             forward_webhook_override.as_deref().or(user_default_webhook)
         } else {
             None
         };
-        let webhook_override_masked = if owned_by_me {
+        let webhook_override_masked = if owned_by_me && discord_feature {
             forward_webhook_override
                 .as_deref()
                 .map(Self::mask_discord_webhook)
@@ -1896,21 +2545,27 @@ impl Store {
             extensions,
             message_count,
             unread_count,
-            forward_email_enabled: owned_by_me && forward_email_enabled,
-            forward_webhook_enabled: owned_by_me && forward_webhook_enabled,
-            forward_keep_copy: owned_by_me && forward_keep_copy,
-            forward_email_override: if owned_by_me {
-                forward_email_override
+            forward_email_enabled: owned_by_me
+                && email_feature
+                && forward_email_enabled
+                && eff_email_verified,
+            forward_webhook_enabled: owned_by_me && discord_feature && forward_webhook_enabled,
+            forward_keep_copy: owned_by_me && any_feature && forward_keep_copy,
+            forward_email_override: email_override,
+            forward_webhook_override_set: owned_by_me
+                && discord_feature
+                && forward_webhook_override.is_some(),
+            forward_webhook_override_masked: webhook_override_masked,
+            effective_forward_email: effective_email,
+            effective_forward_email_verified: eff_email_verified,
+            effective_forward_webhook_set: effective_webhook_raw.is_some(),
+            effective_forward_webhook_masked: effective_webhook_masked,
+            last_forward_at: if owned_by_me && any_feature {
+                last_forward_at
             } else {
                 None
             },
-            forward_webhook_override_set: owned_by_me && forward_webhook_override.is_some(),
-            forward_webhook_override_masked: webhook_override_masked,
-            effective_forward_email: effective_email,
-            effective_forward_webhook_set: effective_webhook_raw.is_some(),
-            effective_forward_webhook_masked: effective_webhook_masked,
-            last_forward_at: if owned_by_me { last_forward_at } else { None },
-            last_forward_error: if owned_by_me {
+            last_forward_error: if owned_by_me && any_feature {
                 last_forward_error
             } else {
                 None
@@ -2196,6 +2851,7 @@ impl Store {
         Ok(view)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update_address_forwarding(
         &self,
         user_id: &str,
@@ -2204,6 +2860,22 @@ impl Store {
         password: Option<&str>,
         now: i64,
     ) -> Result<AddressView, StoreError> {
+        let (view, _) =
+            self.update_address_forwarding_tracking(user_id, raw_local_part, patch, password, now)?;
+        Ok(view)
+    }
+
+    /// Updates per-address forwarding settings and returns `(view, email_needing_verification)`
+    /// where `email_needing_verification` is `Some(email)` only when `forward_email_override`
+    /// changed to a new canonical address that is not yet verified for `user_id`.
+    pub fn update_address_forwarding_tracking(
+        &self,
+        user_id: &str,
+        raw_local_part: &str,
+        patch: ForwardingPatch,
+        password: Option<&str>,
+        now: i64,
+    ) -> Result<(AddressView, Option<String>), StoreError> {
         let lp = Self::normalize_local_part(raw_local_part, &self.config.mail_domain)?;
 
         let validated_email_ov = match (patch.clear_email_override, patch.forward_email_override) {
@@ -2225,7 +2897,7 @@ impl Store {
 
         let verified_hash = self.preverify_address_password(&lp, password, now)?;
 
-        let to_unlink = {
+        let (to_unlink, email_needing_verification) = {
             let mut conn = self.lock_conn();
             let tx = conn.transaction()?;
 
@@ -2233,7 +2905,9 @@ impl Store {
 
             let row: Option<ForwardSettingsRow> = tx
                 .query_row(
-                    "SELECT id, owner_id, forward_keep_copy, forward_email_override, forward_webhook_override, lock_password_hash
+                    "SELECT id, owner_id, forward_email_enabled, forward_webhook_enabled,
+                            forward_keep_copy, forward_email_override, forward_webhook_override,
+                            lock_password_hash
                      FROM addresses WHERE local_part = ?1",
                     params![lp],
                     |r| {
@@ -2244,13 +2918,23 @@ impl Store {
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
                 .optional()?;
 
-            let Some((id, owner_id, cur_keep_copy_i, cur_email_ov, cur_webhook_ov, lock_hash)) =
-                row
+            let Some((
+                id,
+                owner_id,
+                cur_email_en_i,
+                cur_webhook_en_i,
+                cur_keep_copy_i,
+                cur_email_ov,
+                cur_webhook_ov,
+                lock_hash,
+            )) = row
             else {
                 tx.commit()?;
                 drop(conn);
@@ -2269,31 +2953,76 @@ impl Store {
                 return Err(StoreError::LockedByOther);
             }
 
+            let cur_email_en = cur_email_en_i != 0;
+            let cur_webhook_en = cur_webhook_en_i != 0;
+            let prev_ov_canonical = cur_email_ov.as_deref().map(Self::canonical_email);
+
             let next_keep_copy = patch.forward_keep_copy.unwrap_or(cur_keep_copy_i != 0);
             let next_email_ov = validated_email_ov.unwrap_or(cur_email_ov);
             let next_webhook_ov = validated_webhook_ov.unwrap_or(cur_webhook_ov);
+            let next_ov_canonical = next_email_ov.as_deref().map(Self::canonical_email);
+            let email_ov_changed = next_ov_canonical != prev_ov_canonical;
 
             let (def_email, def_webhook) = Self::load_user_defaults_tx(&tx, user_id)?;
             let eff_email = next_email_ov.as_deref().or(def_email.as_deref());
             let eff_webhook = next_webhook_ov.as_deref().or(def_webhook.as_deref());
 
-            if patch.forward_email_enabled && eff_email.is_none() {
-                tx.commit()?;
-                drop(conn);
-                self.unlink_blobs(&to_unlink);
-                return Err(StoreError::InvalidTarget(
-                    "Set a default forwarding email (in Settings) or an override email first"
-                        .to_string(),
-                ));
+            let eff_email_verified = match eff_email {
+                Some(e) => Self::is_email_verified_for_user_conn(&tx, user_id, e)?,
+                None => false,
+            };
+
+            let mut next_email_en = patch.forward_email_enabled.unwrap_or(cur_email_en);
+            let mut next_webhook_en = patch.forward_webhook_enabled.unwrap_or(cur_webhook_en);
+
+            // Only validate/enforce email toggle when email forwarding is enabled in config
+            // (preserving untouched column when feature is disabled).
+            if self.config.enable_email_forwarding && next_email_en {
+                if eff_email.is_none() {
+                    if patch.forward_email_enabled == Some(true) && !patch.clear_email_override {
+                        tx.commit()?;
+                        drop(conn);
+                        self.unlink_blobs(&to_unlink);
+                        return Err(StoreError::InvalidTarget(
+                            "Set a default forwarding email (in Settings) or an override email first"
+                                .to_string(),
+                        ));
+                    }
+                    next_email_en = false;
+                } else if !eff_email_verified {
+                    if email_ov_changed || patch.clear_email_override {
+                        // Saving or clearing an override to an unverified target auto-pauses
+                        // email forwarding rather than rejecting the override edit.
+                        next_email_en = false;
+                    } else {
+                        tx.commit()?;
+                        drop(conn);
+                        self.unlink_blobs(&to_unlink);
+                        return Err(StoreError::EmailNotVerified);
+                    }
+                }
             }
-            if patch.forward_webhook_enabled && eff_webhook.is_none() {
-                tx.commit()?;
-                drop(conn);
-                self.unlink_blobs(&to_unlink);
-                return Err(StoreError::InvalidTarget(
-                    "Set a default Discord webhook (in Settings) or an override webhook first"
-                        .to_string(),
-                ));
+
+            if self.config.enable_discord_forwarding && next_webhook_en && eff_webhook.is_none() {
+                if patch.forward_webhook_enabled == Some(true) && !patch.clear_webhook_override {
+                    tx.commit()?;
+                    drop(conn);
+                    self.unlink_blobs(&to_unlink);
+                    return Err(StoreError::InvalidTarget(
+                        "Set a default Discord webhook (in Settings) or an override webhook first"
+                            .to_string(),
+                    ));
+                }
+                next_webhook_en = false;
+            }
+
+            let mut need_verify = None;
+            if self.config.enable_email_forwarding
+                && email_ov_changed
+                && let Some(ref new_ov) = next_email_ov
+                && !Self::is_email_verified_for_user_conn(&tx, user_id, new_ov)?
+            {
+                need_verify = Some(new_ov.clone());
             }
 
             tx.execute(
@@ -2307,8 +3036,8 @@ impl Store {
                      last_activity_at = ?6
                  WHERE id = ?7",
                 params![
-                    if patch.forward_email_enabled { 1 } else { 0 },
-                    if patch.forward_webhook_enabled { 1 } else { 0 },
+                    if next_email_en { 1 } else { 0 },
+                    if next_webhook_en { 1 } else { 0 },
                     if next_keep_copy { 1 } else { 0 },
                     next_email_ov,
                     next_webhook_ov,
@@ -2318,12 +3047,12 @@ impl Store {
             )?;
 
             tx.commit()?;
-            to_unlink
+            (to_unlink, need_verify)
         };
 
         self.unlink_blobs(&to_unlink);
         let (view, _) = self.get_inbox_with_password(user_id, &lp, password, now)?;
-        Ok(view)
+        Ok((view, email_needing_verification))
     }
 
     pub fn generate_address(
@@ -2419,6 +3148,11 @@ impl Store {
     ) -> Result<(Vec<AddressView>, Vec<AddressView>), StoreError> {
         let conn = self.lock_conn();
         let (def_email, def_webhook) = Self::load_user_defaults_conn(&conn, user_id)?;
+        let verified_emails = if self.config.enable_email_forwarding {
+            Self::load_verified_emails_conn(&conn, user_id)?
+        } else {
+            HashSet::new()
+        };
 
         // AUTH_MODE=none password locks keep owner_id NULL; the anonymous
         // identity sees every locked address (each stays password-gated).
@@ -2469,6 +3203,10 @@ impl Store {
             let last_fwd_err: Option<String> = row.get(12)?;
             let msg_count: i64 = row.get(13)?;
             let unread_count: i64 = row.get(14)?;
+            let eff_email_verified = email_ov
+                .as_deref()
+                .or(def_email.as_deref())
+                .is_some_and(|e| verified_emails.contains(&Self::canonical_email(e)));
             Ok(self.build_address_view(
                 lp,
                 is_perm,
@@ -2487,6 +3225,7 @@ impl Store {
                 webhook_ov,
                 def_email.as_deref(),
                 def_webhook.as_deref(),
+                eff_email_verified,
                 last_fwd_at,
                 last_fwd_err,
             ))
@@ -2623,7 +3362,7 @@ impl Store {
                 return Ok((
                     self.build_address_view(
                         lookup_lp, false, false, false, None, now, None, 0, 0, 0, false, false,
-                        false, None, None, None, None, None, None,
+                        false, None, None, None, None, false, None, None,
                     ),
                     Vec::new(),
                 ));
@@ -2687,6 +3426,14 @@ impl Store {
                 .iter()
                 .filter(|m| m.first_read_at.is_none())
                 .count() as i64;
+            let eff_email_verified = if manageable && self.config.enable_email_forwarding {
+                match email_ov.as_deref().or(def_email.as_deref()) {
+                    Some(e) => Self::is_email_verified_for_user_conn(&tx, user_id, e)?,
+                    None => false,
+                }
+            } else {
+                false
+            };
             let view = self.build_address_view(
                 lookup_lp,
                 is_permanent,
@@ -2705,6 +3452,7 @@ impl Store {
                 webhook_ov,
                 def_email.as_deref(),
                 def_webhook.as_deref(),
+                eff_email_verified,
                 last_fwd_at,
                 last_fwd_err,
             );
@@ -3602,7 +4350,7 @@ impl Store {
                 params![idle_cutoff],
             )?;
 
-            // 4. Expired tombstones and old daily relay counters (> 3 days old)
+            // 4. Expired tombstones, old daily counters (> 3 days old), and expired unverified tokens
             stats.expired_tombstones = tx.execute(
                 "DELETE FROM tombstones WHERE expires_at <= ?1",
                 params![now],
@@ -3610,6 +4358,19 @@ impl Store {
             let _ = tx.execute(
                 "DELETE FROM user_relay_usage WHERE day_key < ?1",
                 params![Self::day_key(now) - 3],
+            );
+            let _ = tx.execute(
+                "DELETE FROM user_verify_usage WHERE day_key < ?1",
+                params![Self::day_key(now) - 3],
+            );
+            let _ = tx.execute(
+                "DELETE FROM forward_email_verifications
+                 WHERE verified_at IS NULL
+                   AND (
+                       (token_expires_at IS NOT NULL AND token_expires_at <= ?1)
+                       OR (token_hash IS NULL AND (token_created_at IS NULL OR token_created_at <= ?2))
+                   )",
+                params![now, now - 3600],
             );
 
             tx.commit()?;

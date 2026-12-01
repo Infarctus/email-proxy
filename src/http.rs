@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::FormRejection;
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -18,11 +19,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::config::{AuthMode, Config, is_valid_user_id};
-use crate::forward::Forwarder;
+use crate::forward::{Forwarder, html_escape};
 use crate::mime::sanitize_filename;
 use crate::store::{
     AddressView, ForwardingPatch, MessageDetail, MessageSummary, QuotaGuard, RawBlob, Store,
-    StoreError, UserSettingsView,
+    StoreError, UserSettingsView, VerifyDecisionOutcome, VerifyPrep,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -33,6 +34,7 @@ const SSE_KEEPALIVE: Duration = Duration::from_secs(25);
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 const TEST_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 pub(crate) const DASHBOARD_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub(crate) const VERIFY_PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailEventKind {
@@ -143,6 +145,10 @@ fn map_store_error(err: StoreError) -> Response {
         ),
         StoreError::PasswordRequired => ApiError::resp(StatusCode::FORBIDDEN, "Password required"),
         StoreError::WrongPassword => ApiError::resp(StatusCode::FORBIDDEN, "Incorrect password"),
+        StoreError::EmailNotVerified => ApiError::resp(StatusCode::BAD_REQUEST, err.to_string()),
+        StoreError::VerifyCooldown(_) | StoreError::VerifyLimitReached => {
+            ApiError::resp(StatusCode::TOO_MANY_REQUESTS, err.to_string())
+        }
         StoreError::Internal(msg) => {
             tracing::error!(error = %msg, "Internal error");
             ApiError::resp(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
@@ -310,15 +316,16 @@ where
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let any_forwarding = state.config.any_forwarding_enabled();
+    let email_forwarding = state.config.enable_email_forwarding;
+
+    let mut r = Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/app.css", get(app_css))
         .route("/api/me", get(get_me))
         .route("/api/events", get(sse_events))
-        .route("/api/settings", get(get_settings).put(update_settings))
-        .route("/api/settings/test", post(test_forwarding))
         .route("/api/addresses", get(list_addresses))
         .route("/api/addresses/generate", post(generate_address))
         .route("/api/permanent", post(create_permanent))
@@ -329,10 +336,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/addresses/{local_part}/lock", post(lock_address))
         .route("/api/addresses/{local_part}/extend", post(extend_lock))
         .route("/api/addresses/{local_part}/promote", post(promote_address))
-        .route(
-            "/api/addresses/{local_part}/forwarding",
-            put(update_address_forwarding),
-        )
         .route("/api/messages/{id}/read", post(read_message))
         .route("/api/messages/{id}/extend", post(extend_message))
         .route("/api/messages/{id}/html", get(get_message_html))
@@ -341,8 +344,31 @@ pub fn router(state: AppState) -> Router {
             "/api/messages/{id}/attachments/{idx}",
             get(download_attachment),
         )
-        .route("/api/messages/{id}", delete(delete_message))
-        .with_state(state)
+        .route("/api/messages/{id}", delete(delete_message));
+
+    if any_forwarding {
+        r = r
+            .route("/api/settings", get(get_settings).put(update_settings))
+            .route("/api/settings/test", post(test_forwarding))
+            .route(
+                "/api/addresses/{local_part}/forwarding",
+                put(update_address_forwarding),
+            );
+    }
+
+    if email_forwarding {
+        r = r
+            .route(
+                "/api/settings/verify-email",
+                post(resend_email_verification),
+            )
+            .route(
+                "/forward/verify",
+                get(get_forward_verify).post(post_forward_verify),
+            );
+    }
+
+    r.with_state(state)
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
@@ -430,6 +456,8 @@ struct MeResponse {
     permanent_slots_max: usize,
     lock_days: i64,
     max_lock_days: i64,
+    email_forwarding_enabled: bool,
+    discord_forwarding_enabled: bool,
     smtp_relay_configured: bool,
 }
 
@@ -454,6 +482,8 @@ async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
         },
         lock_days: state.config.lock_duration_secs / 86400,
         max_lock_days: state.config.max_lock_horizon_secs / 86400,
+        email_forwarding_enabled: state.config.enable_email_forwarding,
+        discord_forwarding_enabled: state.config.enable_discord_forwarding,
         smtp_relay_configured: state.forwarder.is_relay_configured(),
     })
 }
@@ -461,6 +491,9 @@ async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
 // ---- User Forwarding Settings ----
 
 async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.config.any_forwarding_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let user = match extract_user(&headers, &state.config) {
         Ok(u) => u,
         Err(r) => return *r,
@@ -469,6 +502,71 @@ async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Resp
     match run_blocking(move || store.get_user_settings(&user.id, Store::now_secs())).await {
         Ok(view) => no_store_json::<UserSettingsView>(view),
         Err(resp) => *resp,
+    }
+}
+
+enum VerifyDispatchOutcome {
+    AlreadyVerified,
+    Dispatched,
+}
+
+async fn dispatch_email_verification(
+    state: &AppState,
+    user_id: &str,
+    email: &str,
+) -> Result<VerifyDispatchOutcome, Box<Response>> {
+    let store = state.store.clone();
+    let uid = user_id.to_string();
+    let email_owned = email.to_string();
+    let prep = run_blocking(move || {
+        store.prepare_email_verification(&uid, &email_owned, Store::now_secs())
+    })
+    .await?;
+
+    match prep {
+        VerifyPrep::AlreadyVerified => Ok(VerifyDispatchOutcome::AlreadyVerified),
+        VerifyPrep::SuppressedRefused => {
+            // Identical response and timing as SendToken: never leak refusal state.
+            Ok(VerifyDispatchOutcome::Dispatched)
+        }
+        VerifyPrep::SendToken {
+            token,
+            token_hash,
+            email_display,
+            day_key,
+        } => {
+            let Some(permit) = state.forwarder.try_reserve_verify_slot() else {
+                let st_rb = state.store.clone();
+                let uid_rb = user_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_rb.rollback_verify_send(&uid_rb, &token_hash, day_key);
+                })
+                .await;
+                return Err(Box::new(ApiError::resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Verification email queue is busy; please try again shortly",
+                )));
+            };
+
+            let fwd = state.forwarder.clone();
+            let st_rb = state.store.clone();
+            let uid_bg = user_id.to_string();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = fwd.send_verification_email(&email_display, &token).await {
+                    tracing::warn!(
+                        user_id = %uid_bg,
+                        error = %e,
+                        "Background confirmation email send failed"
+                    );
+                    let _ = tokio::task::spawn_blocking(move || {
+                        st_rb.rollback_verify_send(&uid_bg, &token_hash, day_key);
+                    })
+                    .await;
+                }
+            });
+            Ok(VerifyDispatchOutcome::Dispatched)
+        }
     }
 }
 
@@ -487,6 +585,19 @@ async fn update_settings(
     headers: HeaderMap,
     Json(body): Json<UpdateSettingsRequest>,
 ) -> Response {
+    if !state.config.any_forwarding_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !state.config.enable_email_forwarding
+        && (body.default_forward_email.is_some() || body.clear_email)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !state.config.enable_discord_forwarding
+        && (body.default_forward_webhook.is_some() || body.clear_webhook)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let user = match extract_user(&headers, &state.config) {
         Ok(u) => u,
         Err(r) => return *r,
@@ -495,9 +606,10 @@ async fn update_settings(
         return *r;
     }
     let store = state.store.clone();
-    match run_blocking(move || {
-        store.update_user_settings(
-            &user.id,
+    let uid = user.id.clone();
+    let (view, email_needing_verification) = match run_blocking(move || {
+        store.update_user_settings_tracking(
+            &uid,
             body.default_forward_email,
             body.clear_email,
             body.default_forward_webhook,
@@ -507,7 +619,106 @@ async fn update_settings(
     })
     .await
     {
-        Ok(view) => no_store_json::<UserSettingsView>(view),
+        Ok(pair) => pair,
+        Err(resp) => return *resp,
+    };
+
+    if let Some(email) = email_needing_verification
+        && state.forwarder.is_relay_configured()
+        && let Err(_resp) = dispatch_email_verification(&state, &user.id, &email).await
+    {
+        tracing::warn!(
+            user_id = %user.id,
+            "Saved unverified default email; automatic confirmation dispatch deferred"
+        );
+    }
+
+    no_store_json::<UserSettingsView>(view)
+}
+
+#[derive(Deserialize, Default)]
+struct ResendVerificationRequest {
+    #[serde(default)]
+    email: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ResendVerificationResponse {
+    ok: bool,
+    already_verified: bool,
+    message: String,
+}
+
+async fn resend_email_verification(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<ResendVerificationRequest>>,
+) -> Response {
+    if !state.config.enable_email_forwarding {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let user = match extract_user(&headers, &state.config) {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    if let Err(r) = verify_csrf(&headers, &state.config) {
+        return *r;
+    }
+
+    let requested = body
+        .and_then(|Json(b)| b.email)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let target_email = match requested {
+        Some(raw) => {
+            let st = state.store.clone();
+            let uid = user.id.clone();
+            match run_blocking(move || st.is_user_configured_forward_email(&uid, &raw)).await {
+                Ok(Some(configured)) => configured,
+                Ok(None) => {
+                    return ApiError::resp(
+                        StatusCode::BAD_REQUEST,
+                        "Save this forwarding email address first before requesting confirmation",
+                    );
+                }
+                Err(resp) => return *resp,
+            }
+        }
+        None => {
+            let st = state.store.clone();
+            let uid = user.id.clone();
+            match run_blocking(move || st.get_user_settings_raw(&uid)).await {
+                Ok((Some(saved), _)) => saved,
+                Ok((None, _)) => {
+                    return ApiError::resp(
+                        StatusCode::BAD_REQUEST,
+                        "Save a forwarding email address first before requesting confirmation",
+                    );
+                }
+                Err(resp) => return *resp,
+            }
+        }
+    };
+
+    if !state.forwarder.is_relay_configured() {
+        return ApiError::resp(
+            StatusCode::BAD_REQUEST,
+            "SMTP relay is not configured (set SMTP_RELAY_HOST)",
+        );
+    }
+
+    match dispatch_email_verification(&state, &user.id, &target_email).await {
+        Ok(VerifyDispatchOutcome::AlreadyVerified) => no_store_json(ResendVerificationResponse {
+            ok: true,
+            already_verified: true,
+            message: "This forwarding email is already confirmed".to_string(),
+        }),
+        Ok(VerifyDispatchOutcome::Dispatched) => no_store_json(ResendVerificationResponse {
+            ok: true,
+            already_verified: false,
+            message: format!("Confirmation email sent to {target_email}"),
+        }),
         Err(resp) => *resp,
     }
 }
@@ -528,6 +739,9 @@ async fn test_forwarding(
     headers: HeaderMap,
     Json(body): Json<TestForwardingRequest>,
 ) -> Response {
+    if !state.config.any_forwarding_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let user = match extract_user(&headers, &state.config) {
         Ok(u) => u,
         Err(r) => return *r,
@@ -541,6 +755,13 @@ async fn test_forwarding(
             StatusCode::BAD_REQUEST,
             "target must be 'webhook' or 'email'",
         );
+    }
+
+    if body.target == "email" && !state.config.enable_email_forwarding {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if body.target == "webhook" && !state.config.enable_discord_forwarding {
+        return StatusCode::NOT_FOUND.into_response();
     }
 
     let store = state.store.clone();
@@ -585,6 +806,22 @@ async fn test_forwarding(
                     "Save a forwarding email address first before testing",
                 );
             };
+            let st_ver = state.store.clone();
+            let uid_ver = user.id.clone();
+            let dest_ver = dest.clone();
+            let verified =
+                match run_blocking(move || st_ver.is_email_verified_for_user(&uid_ver, &dest_ver))
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                };
+            if !verified {
+                return ApiError::resp(
+                    StatusCode::BAD_REQUEST,
+                    "Confirm your forwarding email address before sending a test email",
+                );
+            }
             if !state.forwarder.is_relay_configured() {
                 return ApiError::resp(
                     StatusCode::BAD_REQUEST,
@@ -916,9 +1153,9 @@ async fn promote_address(
 #[derive(Deserialize)]
 struct UpdateForwardingRequest {
     #[serde(default)]
-    forward_email_enabled: bool,
+    forward_email_enabled: Option<bool>,
     #[serde(default)]
-    forward_webhook_enabled: bool,
+    forward_webhook_enabled: Option<bool>,
     forward_keep_copy: Option<bool>,
     forward_email_override: Option<String>,
     #[serde(default)]
@@ -934,6 +1171,23 @@ async fn update_address_forwarding(
     Path(local_part): Path<String>,
     Json(body): Json<UpdateForwardingRequest>,
 ) -> Response {
+    if !state.config.any_forwarding_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !state.config.enable_email_forwarding
+        && (body.forward_email_enabled.is_some()
+            || body.forward_email_override.is_some()
+            || body.clear_email_override)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !state.config.enable_discord_forwarding
+        && (body.forward_webhook_enabled.is_some()
+            || body.forward_webhook_override.is_some()
+            || body.clear_webhook_override)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let user = match extract_user(&headers, &state.config) {
         Ok(u) => u,
         Err(r) => return *r,
@@ -953,20 +1207,34 @@ async fn update_address_forwarding(
     };
     let password = inbox_password(&headers);
     let needs_permit = password.is_some();
-    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
-        store.update_address_forwarding(
-            &user.id,
-            &local_part,
-            patch,
-            password.as_deref(),
-            Store::now_secs(),
-        )
-    })
-    .await
+    let uid = user.id.clone();
+    let (addr, email_needing_verification) =
+        match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
+            store.update_address_forwarding_tracking(
+                &uid,
+                &local_part,
+                patch,
+                password.as_deref(),
+                Store::now_secs(),
+            )
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(resp) => return *resp,
+        };
+
+    if let Some(email) = email_needing_verification
+        && state.forwarder.is_relay_configured()
+        && let Err(_resp) = dispatch_email_verification(&state, &user.id, &email).await
     {
-        Ok(addr) => no_store_json(addr),
-        Err(resp) => *resp,
+        tracing::warn!(
+            user_id = %user.id,
+            "Saved unverified email override; automatic confirmation dispatch deferred"
+        );
     }
+
+    no_store_json(addr)
 }
 
 #[derive(Deserialize)]
@@ -1417,4 +1685,221 @@ fn no_store_json<T: Serialize>(value: T) -> Response {
         HeaderValue::from_static("private, no-store"),
     );
     resp
+}
+
+// ---- Public Email Forwarding Verification & Permanent Refusal ----
+
+#[derive(Deserialize, Default)]
+struct VerifyPageQuery {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VerifySubmitForm {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    decision: Option<String>,
+}
+
+fn verify_html_response(status: StatusCode, title: &str, body_html: &str) -> Response {
+    let esc_title = html_escape(title);
+    let page = format!(
+        "<!doctype html>\
+         <html lang=\"en\">\
+         <head>\
+         <meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{esc_title} — Email Proxy</title>\
+         <style>\
+         :root{{color-scheme:dark;font:14px/1.55 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}}\
+         *{{box-sizing:border-box}}\
+         body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at 75% 0%,rgba(35,38,63,.45),transparent 55%),#0c1018;color:#edf0f7}}\
+         .card{{width:min(520px,100%);background:#141a26;border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:26px 28px;box-shadow:0 18px 50px rgba(0,0,0,.45)}}\
+         .brand{{font-size:11px;letter-spacing:1.5px;text-transform:uppercase;color:#919bad;font-weight:650;margin-bottom:10px}}\
+         h1{{margin:0 0 12px;font-size:20px;line-height:1.3}}\
+         p{{margin:0 0 14px;color:#cbd5e1}}\
+         code{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#0d1320;padding:2px 6px;border-radius:6px;border:1px solid rgba(255,255,255,.08);color:#edf0f7;word-break:break-all}}\
+         .actions{{display:flex;flex-direction:column;gap:12px;margin-top:20px}}\
+         form{{margin:0}}\
+         button{{width:100%;padding:11px 16px;border-radius:9px;font:inherit;font-weight:600;cursor:pointer;border:1px solid transparent;transition:background .15s,border-color .15s}}\
+         button.primary{{background:#7784e5;border-color:rgba(165,180,252,.35);color:#fff}}\
+         button.primary:hover{{background:#8894ed}}\
+         button.danger{{background:rgba(225,90,114,.16);border-color:rgba(225,90,114,.42);color:#fda4af}}\
+         button.danger:hover{{background:rgba(225,90,114,.28)}}\
+         .sub{{font-size:12px;color:#919bad;margin:6px 0 0}}\
+         .divider{{height:1px;background:rgba(255,255,255,.08);margin:4px 0}}\
+         .ok{{color:#6ee7b7}}\
+         .err{{color:#fda4af}}\
+         </style>\
+         </head>\
+         <body><main class=\"card\"><div class=\"brand\">Email Proxy</div>{body_html}</main></body>\
+         </html>"
+    );
+    let mut resp = (status, Html(page)).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(VERIFY_PAGE_CSP),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+fn verify_invalid_page() -> Response {
+    verify_html_response(
+        StatusCode::BAD_REQUEST,
+        "Invalid or expired link",
+        "<h1 class=\"err\">Invalid or expired confirmation link</h1>\
+         <p>This confirmation link is invalid, has already been used, or has expired.</p>\
+         <p class=\"sub\">If you still want to enable email forwarding, request a new confirmation email from your Email Proxy settings.</p>",
+    )
+}
+
+async fn get_forward_verify(
+    State(state): State<AppState>,
+    Query(query): Query<VerifyPageQuery>,
+) -> Response {
+    if !state.config.enable_email_forwarding {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(token) = query.token.filter(|t| !t.is_empty()) else {
+        return verify_invalid_page();
+    };
+    let store = state.store.clone();
+    let tok_lookup = token.clone();
+    let info =
+        match run_blocking(move || store.lookup_verification_token(&tok_lookup, Store::now_secs()))
+            .await
+        {
+            Ok(Some(info)) => info,
+            Ok(None) => return verify_invalid_page(),
+            Err(resp) => return *resp,
+        };
+
+    let esc_email = html_escape(&info.email_display);
+    let esc_domain = html_escape(&state.config.mail_domain);
+    let esc_token = html_escape(&token);
+    let refuse_first = query.action.as_deref() == Some("refuse");
+
+    let confirm_block = format!(
+        "<form method=\"POST\" action=\"/forward/verify\">\
+           <input type=\"hidden\" name=\"token\" value=\"{esc_token}\">\
+           <input type=\"hidden\" name=\"decision\" value=\"confirm\">\
+           <button type=\"submit\" class=\"primary\">Confirm email forwarding</button>\
+           <p class=\"sub\">Allow the requesting account on {esc_domain} to forward emails to <code>{esc_email}</code>.</p>\
+         </form>"
+    );
+    let refuse_block = format!(
+        "<form method=\"POST\" action=\"/forward/verify\">\
+           <input type=\"hidden\" name=\"token\" value=\"{esc_token}\">\
+           <input type=\"hidden\" name=\"decision\" value=\"refuse\">\
+           <button type=\"submit\" class=\"danger\">Permanently refuse</button>\
+           <p class=\"sub\">Permanently block all forwarding and confirmation emails to <code>{esc_email}</code> from {esc_domain} (this also stops any existing forwarding to this address).</p>\
+         </form>"
+    );
+
+    let (heading, actions) = if refuse_first {
+        (
+            "Permanently refuse email forwarding?",
+            format!("{refuse_block}<div class=\"divider\"></div>{confirm_block}"),
+        )
+    } else {
+        (
+            "Confirm email forwarding",
+            format!("{confirm_block}<div class=\"divider\"></div>{refuse_block}"),
+        )
+    };
+
+    let body = format!(
+        "<h1>{heading}</h1>\
+         <p>An account on <strong>{esc_domain}</strong> requested to forward incoming emails to <code>{esc_email}</code>.</p>\
+         <div class=\"actions\">{actions}</div>"
+    );
+
+    verify_html_response(StatusCode::OK, heading, &body)
+}
+
+async fn post_forward_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    form: Result<Form<VerifySubmitForm>, FormRejection>,
+) -> Response {
+    if !state.config.enable_email_forwarding {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(r) = verify_csrf(&headers, &state.config) {
+        return *r;
+    }
+    let Ok(Form(body)) = form else {
+        return verify_invalid_page();
+    };
+    let Some(token) = body.token.filter(|t| !t.is_empty()) else {
+        return verify_invalid_page();
+    };
+    let decision = body.decision.as_deref().unwrap_or("");
+    let store = state.store.clone();
+    let outcome = match decision {
+        "confirm" => {
+            match run_blocking(move || store.confirm_verification_token(&token, Store::now_secs()))
+                .await
+            {
+                Ok(o) => o,
+                Err(resp) => return *resp,
+            }
+        }
+        "refuse" => {
+            match run_blocking(move || store.refuse_verification_token(&token, Store::now_secs()))
+                .await
+            {
+                Ok(o) => o,
+                Err(resp) => return *resp,
+            }
+        }
+        _ => return verify_invalid_page(),
+    };
+
+    let esc_domain = html_escape(&state.config.mail_domain);
+    match outcome {
+        VerifyDecisionOutcome::Confirmed { email_display } => {
+            let esc_email = html_escape(&email_display);
+            verify_html_response(
+                StatusCode::OK,
+                "Forwarding confirmed",
+                &format!(
+                    "<h1 class=\"ok\">Email forwarding confirmed</h1>\
+                     <p>Incoming emails can now be forwarded to <code>{esc_email}</code> for the requesting account on <strong>{esc_domain}</strong>.</p>\
+                     <p class=\"sub\">You may safely close this tab.</p>"
+                ),
+            )
+        }
+        VerifyDecisionOutcome::Refused { email_display } => {
+            let esc_email = html_escape(&email_display);
+            verify_html_response(
+                StatusCode::OK,
+                "Forwarding permanently refused",
+                &format!(
+                    "<h1>Forwarding permanently refused</h1>\
+                     <p><code>{esc_email}</code> has been permanently blocked from receiving forwarded or confirmation emails from <strong>{esc_domain}</strong>.</p>\
+                     <p class=\"sub\">Any active forwarding to this address has been disabled. You may safely close this tab.</p>"
+                ),
+            )
+        }
+        VerifyDecisionOutcome::InvalidOrExpired => verify_invalid_page(),
+    }
 }

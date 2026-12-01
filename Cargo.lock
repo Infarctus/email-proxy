@@ -281,6 +281,7 @@ dependencies = [
  "percent-encoding",
  "rand",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pemfile",

@@ -31,6 +31,10 @@ export async function loadMe(): Promise<void> {
   if (intro && me.auth_mode === 'none') {
     intro.textContent = 'Open any inbox or generate a random address. Locking an address protects its mail behind a password.';
   }
+  const anyFwd = me.email_forwarding_enabled || me.discord_forwarding_enabled;
+  $('open-settings-btn').hidden = !anyFwd;
+  const introFwd = $('intro-forwarding-hint');
+  if (introFwd) introFwd.hidden = !anyFwd;
 }
 
 function addressHeaderSig(addr: AddressView | null, msgCount: number): string {
@@ -46,6 +50,7 @@ function addressHeaderSig(addr: AddressView | null, msgCount: number): string {
     addr.forward_email_override,
     addr.forward_webhook_override_masked,
     addr.effective_forward_email,
+    addr.effective_forward_email_verified,
     addr.effective_forward_webhook_masked,
     addr.last_forward_at,
     addr.last_forward_error,
@@ -156,7 +161,9 @@ export function renderInboxHeader(): void {
   const maxPerm = state.me ? state.me.permanent_slots_max : 5;
   const canPromote = addr.locked && !addr.is_permanent && state.permanent.length < maxPerm;
 
-  const fwdActive = addr.forward_email_enabled || addr.forward_webhook_enabled;
+  const emailFeature = !!(state.me && state.me.email_forwarding_enabled);
+  const discordFeature = !!(state.me && state.me.discord_forwarding_enabled);
+  const fwdActive = (emailFeature && addr.forward_email_enabled) || (discordFeature && addr.forward_webhook_enabled);
   const noStore = fwdActive && !addr.forward_keep_copy;
   const statusBadge = addr.is_permanent
     ? `<span class="badge perm">Permanent · ${noStore ? 'Forward & delete (no copy)' : `${state.me!.permanent_unread_ttl_days}d unread / ${state.me!.permanent_read_ttl_hours}h read`}</span>`

@@ -13,11 +13,14 @@ export interface Me {
   permanent_slots_max: number;
   lock_days: number;
   max_lock_days: number;
+  email_forwarding_enabled: boolean;
+  discord_forwarding_enabled: boolean;
   smtp_relay_configured: boolean;
 }
 
 export interface UserSettings {
   default_forward_email: string | null;
+  default_forward_email_verified: boolean;
   default_forward_webhook_set: boolean;
   default_forward_webhook_masked: string | null;
   smtp_relay_configured: boolean;
@@ -45,6 +48,7 @@ export interface AddressView {
   forward_webhook_override_set: boolean;
   forward_webhook_override_masked: string | null;
   effective_forward_email: string | null;
+  effective_forward_email_verified: boolean;
   effective_forward_webhook_set: boolean;
   effective_forward_webhook_masked: string | null;
   last_forward_at: number | null;
@@ -125,9 +129,15 @@ export interface TestForwardingResponse {
   message: string;
 }
 
+export interface ResendVerificationResponse {
+  ok: boolean;
+  already_verified: boolean;
+  message: string;
+}
+
 export interface ForwardingPatch {
-  forward_email_enabled: boolean;
-  forward_webhook_enabled: boolean;
+  forward_email_enabled?: boolean;
+  forward_webhook_enabled?: boolean;
   forward_keep_copy?: boolean;
   forward_email_override?: string;
   clear_email_override?: boolean;

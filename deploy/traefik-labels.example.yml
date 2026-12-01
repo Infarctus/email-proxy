@@ -48,6 +48,19 @@ services:
       # Option A: Chain strip -> ForwardAuth (e.g. authelia@docker or authentik@file) -> internal secret
       - "traefik.http.routers.email-proxy.middlewares=email-proxy-strip,authelia@docker,email-proxy-internal"
 
+      # Public email-forwarding confirmation / permanent-refusal route (bypasses auth).
+      - "traefik.http.middlewares.email-proxy-verify-strip.headers.customrequestheaders.Remote-User="
+      - "traefik.http.middlewares.email-proxy-verify-strip.headers.customrequestheaders.Remote-Name="
+      - "traefik.http.middlewares.email-proxy-verify-strip.headers.customrequestheaders.X-Auth-User="
+      - "traefik.http.middlewares.email-proxy-verify-strip.headers.customrequestheaders.X-Auth-Name="
+      - "traefik.http.middlewares.email-proxy-verify-strip.headers.customrequestheaders.X-Internal-Auth="
+      - "traefik.http.routers.email-proxy-verify.rule=Host(`inbox.example.org`) && Path(`/forward/verify`)"
+      - "traefik.http.routers.email-proxy-verify.entrypoints=websecure"
+      - "traefik.http.routers.email-proxy-verify.tls=true"
+      - "traefik.http.routers.email-proxy-verify.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.email-proxy-verify.middlewares=email-proxy-verify-strip"
+      - "traefik.http.routers.email-proxy-verify.service=email-proxy"
+
       # Option B (solo/small team without an IdP):
       # 1. Remove AUTH_USER_HEADER / AUTH_NAME_HEADER from `environment:` above so email-proxy
       #    uses its default `X-Auth-User` / `X-Auth-Name`.
