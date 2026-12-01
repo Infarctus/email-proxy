@@ -72,7 +72,14 @@ export async function openInbox(rawInput: string, silent = false, forceHeaderReb
       });
       if (pw === null) throw err;
       state.addrPasswords.set(lp, pw);
-      data = await api<InboxResponse>(`/api/addresses/${encodeURIComponent(lp)}`);
+      try {
+        data = await api<InboxResponse>(`/api/addresses/${encodeURIComponent(lp)}`);
+      } catch (retryErr) {
+        if (PW_GATE_ERRORS.has((retryErr as Error).message)) {
+          state.addrPasswords.delete(lp);
+        }
+        throw retryErr;
+      }
     }
     if (seq !== state.inboxSeq) return;
     const switched = state.currentLocalPart !== data.address.local_part;

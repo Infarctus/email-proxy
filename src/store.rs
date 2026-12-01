@@ -3,6 +3,8 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +28,7 @@ type ForwardPlanRow = (
     i64,            // forward_keep_copy
     Option<String>, // forward_email_override
     Option<String>, // forward_webhook_override
+    Option<String>, // lock_password_hash (AUTH_MODE=none password locks)
 );
 type ForwardSettingsRow = (
     i64,            // address id
@@ -130,34 +133,26 @@ pub enum StoreError {
 const MIN_LOCK_PASSWORD_CHARS: usize = 4;
 const MAX_LOCK_PASSWORD_CHARS: usize = 128;
 
-fn hash_lock_password(password: &str) -> Result<String, StoreError> {
-    use argon2::password_hash::{PasswordHasher, SaltString};
-    let salt_bytes: [u8; 16] = rand::random();
-    let salt = SaltString::encode_b64(&salt_bytes)
-        .map_err(|e| StoreError::Internal(format!("salt encoding failed: {e}")))?;
-    argon2::Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|h| h.to_string())
-        .map_err(|e| StoreError::Internal(format!("password hashing failed: {e}")))
+#[cfg(test)]
+struct PasswordOpGuard {
+    active: Arc<AtomicUsize>,
 }
 
-fn verify_lock_password(hash: &str, password: &str) -> bool {
-    use argon2::password_hash::{PasswordHash, PasswordVerifier};
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        return false;
-    };
-    argon2::Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
+#[cfg(test)]
+impl PasswordOpGuard {
+    fn enter(active: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>) -> Self {
+        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(cur, Ordering::SeqCst);
+        Self {
+            active: Arc::clone(active),
+        }
+    }
 }
 
-/// Check access to an address that carries a `lock_password_hash`.
-/// `None` -> PasswordRequired, mismatch -> WrongPassword, match -> Ok.
-fn check_password_gate(hash: &str, password: Option<&str>) -> Result<(), StoreError> {
-    match password {
-        None => Err(StoreError::PasswordRequired),
-        Some(pw) if verify_lock_password(hash, pw) => Ok(()),
-        Some(_) => Err(StoreError::WrongPassword),
+#[cfg(test)]
+impl Drop for PasswordOpGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -349,6 +344,10 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     config: Arc<Config>,
     pending_blobs: Arc<Mutex<HashSet<String>>>,
+    #[cfg(test)]
+    password_active: Arc<AtomicUsize>,
+    #[cfg(test)]
+    password_peak: Arc<AtomicUsize>,
 }
 
 pub(crate) struct PendingBlobGuard {
@@ -460,7 +459,121 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             config,
             pending_blobs: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            password_active: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            password_peak: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    #[cfg(test)]
+    pub fn password_concurrency_peak(&self) -> usize {
+        self.password_peak.load(Ordering::SeqCst)
+    }
+
+    fn hash_lock_password(&self, password: &str) -> Result<String, StoreError> {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        #[cfg(test)]
+        let _guard = PasswordOpGuard::enter(&self.password_active, &self.password_peak);
+        let salt_bytes: [u8; 16] = rand::random();
+        let salt = SaltString::encode_b64(&salt_bytes)
+            .map_err(|e| StoreError::Internal(format!("salt encoding failed: {e}")))?;
+        argon2::Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| StoreError::Internal(format!("password hashing failed: {e}")))
+    }
+
+    fn verify_lock_password(&self, hash: &str, password: &str) -> bool {
+        use argon2::password_hash::{PasswordHash, PasswordVerifier};
+        #[cfg(test)]
+        let _guard = PasswordOpGuard::enter(&self.password_active, &self.password_peak);
+        let Ok(parsed) = PasswordHash::new(hash) else {
+            return false;
+        };
+        argon2::Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok()
+    }
+
+    /// Check access to an address that carries a `lock_password_hash`.
+    /// `None` -> PasswordRequired, mismatch -> WrongPassword, match -> Ok.
+    fn check_password_gate(&self, hash: &str, password: Option<&str>) -> Result<(), StoreError> {
+        match password {
+            None => Err(StoreError::PasswordRequired),
+            Some(pw) if self.verify_lock_password(hash, pw) => Ok(()),
+            Some(_) => Err(StoreError::WrongPassword),
+        }
+    }
+
+    fn preverify_address_password(
+        &self,
+        lp: &str,
+        password: Option<&str>,
+        now: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let hash: Option<String> = {
+            let conn = self.lock_conn();
+            conn.query_row(
+                "SELECT lock_password_hash FROM addresses
+                 WHERE local_part = ?1
+                   AND lock_password_hash IS NOT NULL
+                   AND (locked_until IS NULL OR locked_until > ?2)",
+                params![lp, now],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        if let Some(h) = hash {
+            self.check_password_gate(&h, password)?;
+            return Ok(Some(h));
+        }
+        Ok(None)
+    }
+
+    fn preverify_message_password(
+        &self,
+        msg_id: &str,
+        password: Option<&str>,
+        live_at: Option<i64>,
+    ) -> Result<Option<String>, StoreError> {
+        let hash: Option<String> = {
+            let conn = self.lock_conn();
+            match live_at {
+                Some(now) => conn
+                    .query_row(
+                        "SELECT a.lock_password_hash
+                         FROM messages m
+                         JOIN addresses a ON a.id = m.address_id
+                         WHERE m.id = ?1 AND m.expires_at > ?2
+                           AND a.is_permanent = 0
+                           AND a.lock_password_hash IS NOT NULL",
+                        params![msg_id, now],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+                None => conn
+                    .query_row(
+                        "SELECT a.lock_password_hash
+                         FROM messages m
+                         JOIN addresses a ON a.id = m.address_id
+                         WHERE m.id = ?1
+                           AND a.is_permanent = 0
+                           AND a.lock_password_hash IS NOT NULL",
+                        params![msg_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+            }
+        };
+        if let Some(h) = hash {
+            self.check_password_gate(&h, password)?;
+            return Ok(Some(h));
+        }
+        Ok(None)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
@@ -1378,7 +1491,8 @@ impl Store {
             let addr_row: Option<ForwardPlanRow> = tx
                 .query_row(
                     "SELECT owner_id, is_permanent, forward_email_enabled, forward_webhook_enabled,
-                            forward_keep_copy, forward_email_override, forward_webhook_override
+                            forward_keep_copy, forward_email_override, forward_webhook_override,
+                            lock_password_hash
                      FROM addresses
                      WHERE local_part = ?1",
                     params![routed_lp],
@@ -1391,6 +1505,7 @@ impl Store {
                             r.get(4)?,
                             r.get(5)?,
                             r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
@@ -1398,19 +1513,23 @@ impl Store {
 
             let plan = match addr_row {
                 Some((
-                    Some(owner_id),
+                    owner_id,
                     is_perm_i,
                     fwd_email_i,
                     fwd_webhook_i,
                     fwd_keep_copy_i,
                     email_ov,
                     webhook_ov,
-                )) => {
+                    lock_hash,
+                )) if owner_id.is_some() || lock_hash.is_some() => {
                     let is_permanent = is_perm_i != 0;
                     let forward_email_enabled = fwd_email_i != 0;
                     let forward_webhook_enabled = fwd_webhook_i != 0;
                     let forward_keep_copy = fwd_keep_copy_i != 0;
-                    let (def_email, def_webhook) = Self::load_user_defaults_tx(&tx, &owner_id)?;
+                    let defaults_user = owner_id
+                        .as_deref()
+                        .unwrap_or(self.config.auth.anonymous_user_id.as_str());
+                    let (def_email, def_webhook) = Self::load_user_defaults_tx(&tx, defaults_user)?;
                     let forward_email_target = email_ov.or(def_email);
                     let forward_webhook_target = webhook_ov.or(def_webhook);
                     let no_store =
@@ -1418,7 +1537,7 @@ impl Store {
 
                     DeliveryPlan::Deliver {
                         routed_local_part: routed_lp,
-                        owner_id: Some(owner_id),
+                        owner_id,
                         is_permanent,
                         no_store,
                         forward_email_enabled,
@@ -1821,13 +1940,24 @@ impl Store {
         user_id: &str,
         now: i64,
     ) -> Result<(), StoreError> {
-        let count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM addresses
-             WHERE owner_id = ?1 AND is_permanent = 0
-               AND locked_until IS NOT NULL AND locked_until > ?2",
-            params![user_id, now],
-            |row| row.get(0),
-        )?;
+        let count: i64 = if self.config.auth.mode == crate::config::AuthMode::None {
+            tx.query_row(
+                "SELECT COUNT(*) FROM addresses
+                 WHERE owner_id IS NULL AND is_permanent = 0
+                   AND lock_password_hash IS NOT NULL
+                   AND locked_until IS NOT NULL AND locked_until > ?1",
+                params![now],
+                |row| row.get(0),
+            )?
+        } else {
+            tx.query_row(
+                "SELECT COUNT(*) FROM addresses
+                 WHERE owner_id = ?1 AND is_permanent = 0
+                   AND locked_until IS NOT NULL AND locked_until > ?2",
+                params![user_id, now],
+                |row| row.get(0),
+            )?
+        };
         if (count as usize) >= self.config.max_locks_per_user {
             return Err(StoreError::LockLimitReached);
         }
@@ -2093,6 +2223,8 @@ impl Store {
                 _ => None, // null/empty without clear_webhook_override => unchanged
             };
 
+        let verified_hash = self.preverify_address_password(&lp, password, now)?;
+
         let to_unlink = {
             let mut conn = self.lock_conn();
             let tx = conn.transaction()?;
@@ -2127,8 +2259,9 @@ impl Store {
             };
 
             if let Some(hash) = lock_hash.as_deref() {
-                // Password-locked address (AUTH_MODE=none)
-                check_password_gate(hash, password)?;
+                if verified_hash.as_deref() != Some(hash) {
+                    self.check_password_gate(hash, password)?;
+                }
             } else if owner_id.as_deref() != Some(user_id) {
                 tx.commit()?;
                 drop(conn);
@@ -2212,7 +2345,7 @@ impl Store {
                     "password must be {MIN_LOCK_PASSWORD_CHARS}-{MAX_LOCK_PASSWORD_CHARS} characters"
                 )));
             }
-            Some(hash_lock_password(pw)?)
+            Some(self.hash_lock_password(pw)?)
         } else {
             None
         };
@@ -2398,6 +2531,7 @@ impl Store {
         now: i64,
     ) -> Result<(AddressView, Vec<MessageSummary>), StoreError> {
         let lp = Self::normalize_local_part(raw_local_part, &self.config.mail_domain)?;
+        let verified_hash = self.preverify_address_password(&lp, password, now)?;
 
         let (view, messages, to_unlink) = {
             let mut conn = self.lock_conn();
@@ -2502,8 +2636,9 @@ impl Store {
 
             if is_private && !owned_by_me {
                 if let Some(hash) = lock_hash.as_deref() {
-                    // Password-locked address (AUTH_MODE=none): gate on the password.
-                    check_password_gate(hash, password)?;
+                    if verified_hash.as_deref() != Some(hash) {
+                        self.check_password_gate(hash, password)?;
+                    }
                 } else {
                     tx.commit()?;
                     drop(conn);
@@ -2512,7 +2647,8 @@ impl Store {
                 }
             }
 
-            let (def_email, def_webhook) = if owned_by_me {
+            let manageable = owned_by_me || lock_hash.is_some();
+            let (def_email, def_webhook) = if manageable {
                 Self::load_user_defaults_tx(&tx, user_id)?
             } else {
                 (None, None)
@@ -2555,7 +2691,7 @@ impl Store {
                 lookup_lp,
                 is_permanent,
                 is_locked,
-                owned_by_me,
+                manageable,
                 owner_name,
                 created_at,
                 locked_until,
@@ -2609,10 +2745,12 @@ impl Store {
                     "password must be {MIN_LOCK_PASSWORD_CHARS}-{MAX_LOCK_PASSWORD_CHARS} characters"
                 )));
             }
-            Some(hash_lock_password(pw)?)
+            Some(self.hash_lock_password(pw)?)
         } else {
             None
         };
+
+        let verified_hash = self.preverify_address_password(&lp, password, now)?;
 
         let to_unlink = {
             let mut conn = self.lock_conn();
@@ -2686,8 +2824,9 @@ impl Store {
                     )?;
                 }
                 Some((id, None, _, _, Some(hash))) => {
-                    // Password-locked by someone: relock requires the correct password.
-                    check_password_gate(&hash, password)?;
+                    if verified_hash.as_deref() != Some(hash.as_str()) {
+                        self.check_password_gate(&hash, password)?;
+                    }
                     let target = lock_until.min(max_allowed);
                     tx.execute(
                         "UPDATE addresses SET locked_until = ?1, last_activity_at = ?2 WHERE id = ?3",
@@ -2695,6 +2834,7 @@ impl Store {
                     )?;
                 }
                 Some((id, None, existing_until, _, None)) if password_lock.is_some() => {
+                    self.check_user_lock_limit_tx(&tx, user_id, now)?;
                     let target = existing_until
                         .unwrap_or(now)
                         .max(lock_until)
@@ -2722,6 +2862,7 @@ impl Store {
                     }
                 }
                 None if password_lock.is_some() => {
+                    self.check_user_lock_limit_tx(&tx, user_id, now)?;
                     tx.execute(
                         "INSERT INTO addresses (local_part, owner_id, owner_name, created_at, last_activity_at, locked_until, extensions, is_permanent, forward_keep_copy, lock_password_hash)
                          VALUES (?1, NULL, NULL, ?2, ?2, ?3, 0, 0, 1, ?4)",
@@ -2755,6 +2896,7 @@ impl Store {
         now: i64,
     ) -> Result<AddressView, StoreError> {
         let lp = Self::normalize_local_part(raw_local_part, &self.config.mail_domain)?;
+        let verified_hash = self.preverify_address_password(&lp, password, now)?;
 
         let to_unlink = {
             let mut conn = self.lock_conn();
@@ -2806,7 +2948,9 @@ impl Store {
                     return Err(StoreError::LockedByOther);
                 }
                 (None, Some(hash)) => {
-                    check_password_gate(hash, password)?;
+                    if verified_hash.as_deref() != Some(hash) {
+                        self.check_password_gate(hash, password)?;
+                    }
                     let max_allowed = now + self.config.max_lock_horizon_secs;
                     let target = (now + self.config.lock_duration_secs).min(max_allowed);
                     let new_until = locked_until.unwrap_or(now).max(target).min(max_allowed);
@@ -2850,6 +2994,8 @@ impl Store {
             return Err(StoreError::ReservedLocalPart(lp));
         }
 
+        let verified_hash = self.preverify_address_password(&lp, password, now)?;
+
         let to_unlink = {
             let mut conn = self.lock_conn();
             let tx = conn.transaction()?;
@@ -2881,9 +3027,9 @@ impl Store {
                         return Err(StoreError::LockedByOther);
                     }
                     (None, Some(hash)) => {
-                        // Password-locked address (AUTH_MODE=none): owner may delete
-                        // by presenting the lock password.
-                        check_password_gate(hash, password)?;
+                        if verified_hash.as_deref() != Some(hash) {
+                            self.check_password_gate(hash, password)?;
+                        }
                     }
                     (None, None) => {
                         tx.commit()?;
@@ -2935,6 +3081,7 @@ impl Store {
         now: i64,
     ) -> Result<MessageDetail, StoreError> {
         let blob_path = self.blob_path_checked(msg_id)?;
+        let verified_hash = self.preverify_message_password(msg_id, password, Some(now))?;
 
         let meta = {
             let mut conn = self.lock_conn();
@@ -2990,8 +3137,9 @@ impl Store {
                     return Err(StoreError::LockedByOther);
                 }
             } else if let Some(hash) = lock_hash.as_deref() {
-                // Password-locked address (AUTH_MODE=none)
-                check_password_gate(hash, password)?;
+                if verified_hash.as_deref() != Some(hash) {
+                    self.check_password_gate(hash, password)?;
+                }
             } else if let Some(until) = locked_until {
                 if until <= now {
                     let to_unlink = Self::purge_expired_lock_for_local_part(&tx, &local_part, now)?;
@@ -3088,6 +3236,7 @@ impl Store {
         now: i64,
     ) -> Result<RawBlob, StoreError> {
         let blob_path = self.blob_path_checked(msg_id)?;
+        let verified_hash = self.preverify_message_password(msg_id, password, Some(now))?;
         {
             let conn = self.lock_conn();
             let row: Option<RawAccessRow> = conn
@@ -3109,8 +3258,9 @@ impl Store {
                     return Err(StoreError::LockedByOther);
                 }
             } else if let Some(hash) = lock_hash.as_deref() {
-                // Password-locked address (AUTH_MODE=none)
-                check_password_gate(hash, password)?;
+                if verified_hash.as_deref() != Some(hash) {
+                    self.check_password_gate(hash, password)?;
+                }
             } else if let Some(until) = locked_until {
                 if until <= now {
                     return Err(StoreError::NotFound);
@@ -3191,6 +3341,7 @@ impl Store {
         now: i64,
     ) -> Result<i64, StoreError> {
         let _ = Self::validate_msg_id(msg_id)?;
+        let verified_hash = self.preverify_message_password(msg_id, password, Some(now))?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
@@ -3227,8 +3378,9 @@ impl Store {
                 return Err(StoreError::LockedByOther);
             }
         } else if let Some(hash) = lock_hash.as_deref() {
-            // Password-locked address (AUTH_MODE=none)
-            check_password_gate(hash, password)?;
+            if verified_hash.as_deref() != Some(hash) {
+                self.check_password_gate(hash, password)?;
+            }
         } else if let Some(until) = locked_until {
             if until <= now {
                 let expired_blobs = Self::purge_expired_lock_for_local_part(&tx, &local_part, now)?;
@@ -3280,6 +3432,7 @@ impl Store {
         now: i64,
     ) -> Result<(), StoreError> {
         let _ = Self::validate_msg_id(msg_id)?;
+        let verified_hash = self.preverify_message_password(msg_id, password, None)?;
         let to_unlink = {
             let mut conn = self.lock_conn();
             let tx = conn.transaction()?;
@@ -3314,8 +3467,9 @@ impl Store {
                     return Err(StoreError::LockedByOther);
                 }
             } else if let Some(hash) = lock_hash.as_deref() {
-                // Password-locked address (AUTH_MODE=none)
-                check_password_gate(hash, password)?;
+                if verified_hash.as_deref() != Some(hash) {
+                    self.check_password_gate(hash, password)?;
+                }
             } else if let Some(until) = locked_until {
                 if until <= now {
                     let expired_blobs =

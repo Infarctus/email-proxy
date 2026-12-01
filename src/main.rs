@@ -34,6 +34,12 @@ async fn main() {
 
     let config = Arc::new(Config::from_env());
     match config.auth.mode {
+        AuthMode::None if config.internal_auth_token.is_some() => tracing::warn!(
+            user_id = %config.auth.anonymous_user_id,
+            bind = %config.http_bind,
+            header = %config.auth.internal_header,
+            "AUTH_MODE=none: HTTP requests share one identity (guarded by INTERNAL_AUTH_TOKEN)"
+        ),
         AuthMode::None => tracing::warn!(
             user_id = %config.auth.anonymous_user_id,
             bind = %config.http_bind,

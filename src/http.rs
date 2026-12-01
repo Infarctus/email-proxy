@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use futures_core::Stream;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::config::{AuthMode, Config, is_valid_user_id};
 use crate::forward::Forwarder;
@@ -56,6 +56,7 @@ pub struct AppState {
     pub smtp_alive: Arc<AtomicBool>,
     pub sse_counts: Arc<Mutex<HashMap<String, usize>>>,
     pub test_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    pub password_sem: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -66,6 +67,7 @@ impl AppState {
         events_tx: broadcast::Sender<MailEvent>,
         smtp_alive: Arc<AtomicBool>,
     ) -> Self {
+        let password_sem = Arc::new(Semaphore::new(config.max_password_concurrency));
         Self {
             config,
             store,
@@ -74,6 +76,7 @@ impl AppState {
             smtp_alive,
             sse_counts: Arc::new(Mutex::new(HashMap::new())),
             test_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            password_sem,
         }
     }
 }
@@ -182,14 +185,6 @@ fn inbox_password(headers: &HeaderMap) -> Option<String> {
 fn extract_user(headers: &HeaderMap, config: &Config) -> Result<AuthUser, Box<Response>> {
     let auth = &config.auth;
 
-    // AUTH_MODE=none: serve every request as a single fixed user.
-    if auth.mode == AuthMode::None {
-        return Ok(AuthUser {
-            id: auth.anonymous_user_id.clone(),
-            name: auth.anonymous_user_name.clone(),
-        });
-    }
-
     if let Some(expected) = config.internal_auth_token.as_deref() {
         let matched = single_header_value(headers, &auth.internal_header)
             .and_then(|v| v.to_str().ok())
@@ -204,6 +199,14 @@ fn extract_user(headers: &HeaderMap, config: &Config) -> Result<AuthUser, Box<Re
                 "Authentication required",
             )));
         }
+    }
+
+    // AUTH_MODE=none: serve every request as a single fixed user.
+    if auth.mode == AuthMode::None {
+        return Ok(AuthUser {
+            id: auth.anonymous_user_id.clone(),
+            name: auth.anonymous_user_name.clone(),
+        });
     }
 
     let id = single_header_value(headers, &auth.user_header)
@@ -279,6 +282,31 @@ where
             "Internal worker error",
         ))),
     }
+}
+
+async fn run_blocking_with_password_permit<F, T>(
+    sem: &Arc<Semaphore>,
+    needs_permit: bool,
+    f: F,
+) -> Result<T, Box<Response>>
+where
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    let _permit = if needs_permit {
+        match sem.clone().acquire_owned().await {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return Err(Box::new(ApiError::resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal worker error",
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    run_blocking(f).await
 }
 
 pub fn router(state: AppState) -> Router {
@@ -924,7 +952,8 @@ async fn update_address_forwarding(
         clear_webhook_override: body.clear_webhook_override,
     };
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.update_address_forwarding(
             &user.id,
             &local_part,
@@ -967,7 +996,9 @@ async fn generate_address(
         return *r;
     }
     let store = state.store.clone();
-    match run_blocking(move || {
+    let needs_permit =
+        body.lock && (state.config.auth.mode == AuthMode::None || body.password.is_some());
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.generate_address(
             &user.id,
             &user.name,
@@ -1001,7 +1032,8 @@ async fn get_inbox(
     };
     let store = state.store.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.get_inbox_with_password(
             &user.id,
             &local_part,
@@ -1039,7 +1071,8 @@ async fn lock_address(
         .and_then(|Json(b)| b.password)
         .or_else(|| inbox_password(&headers));
     let store = state.store.clone();
-    match run_blocking(move || {
+    let needs_permit = state.config.auth.mode == AuthMode::None || password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.lock_address(
             &user.id,
             &user.name,
@@ -1069,7 +1102,8 @@ async fn extend_lock(
     }
     let store = state.store.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.extend_lock(
             &user.id,
             &local_part,
@@ -1098,7 +1132,8 @@ async fn delete_address(
     }
     let store = state.store.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.delete_address(
             &user.id,
             &local_part,
@@ -1129,7 +1164,8 @@ async fn read_message(
     }
     let store = state.store.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.read_message(&user.id, &msg_id, password.as_deref(), Store::now_secs())
     })
     .await
@@ -1160,7 +1196,8 @@ async fn extend_message(
     let store = state.store.clone();
     let id_clone = msg_id.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.extend_message(&user.id, &id_clone, password.as_deref(), Store::now_secs())
     })
     .await
@@ -1197,7 +1234,8 @@ async fn get_message_html(
     let allow_remote = query.remote == 1;
     let store = state.store.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.get_html_srcdoc(
             &user.id,
             &msg_id,
@@ -1227,7 +1265,8 @@ async fn delete_message(
     }
     let store = state.store.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.delete_message(&user.id, &msg_id, password.as_deref(), Store::now_secs())
     })
     .await
@@ -1253,7 +1292,8 @@ async fn download_raw(
     let store = state.store.clone();
     let msg_id_clone = msg_id.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.get_raw_message_encoded(
             &user.id,
             &msg_id_clone,
@@ -1314,7 +1354,8 @@ async fn download_attachment(
     };
     let store = state.store.clone();
     let password = inbox_password(&headers);
-    match run_blocking(move || {
+    let needs_permit = password.is_some();
+    match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.get_attachment(
             &user.id,
             &msg_id,

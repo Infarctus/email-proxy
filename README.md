@@ -107,9 +107,13 @@ custom `auth_request` sidecar work the same way.
 No authentication at all: every request is served as a single fixed user
 (`anonymous` / `Anonymous` by default, configurable via
 `AUTH_ANONYMOUS_USER_ID` / `AUTH_ANONYMOUS_USER_NAME`). Useful for local
-testing or fully private deployments. The app logs a loud warning at startup;
-only run this mode when the HTTP listener is unreachable by untrusted parties
-(keep `HTTP_BIND=127.0.0.1:...` or guard it with a firewall).
+testing or fully private deployments. Startup refuses a non-loopback
+`HTTP_BIND` (anything other than `127.0.0.0/8`, `::1`, or `localhost`) unless
+`AUTH_NONE_ALLOW_NON_LOOPBACK=1` is explicitly set, and the app logs a loud
+warning at startup; only run this mode when the HTTP listener is unreachable by
+untrusted parties (keep `HTTP_BIND=127.0.0.1:...` or guard it with a firewall).
+If `INTERNAL_AUTH_TOKEN` is set, it is still enforced in `AUTH_MODE=none`
+(requests missing or mismatching `INTERNAL_AUTH_HEADER` get `401`).
 
 Because there is no account to tie addresses to, this mode changes the
 address model:
@@ -138,6 +142,7 @@ address model:
 | `INTERNAL_AUTH_HEADER` | `X-Internal-Auth` | Header carrying the gateway shared secret |
 | `AUTH_ANONYMOUS_USER_ID` | `anonymous` | Fixed user ID in `none` mode |
 | `AUTH_ANONYMOUS_USER_NAME` | `Anonymous` | Fixed display name in `none` mode |
+| `AUTH_NONE_ALLOW_NON_LOOPBACK` | `false` | Set to `1` to allow `AUTH_MODE=none` on a non-loopback `HTTP_BIND` |
 
 ## Configuration (environment variables)
 
@@ -165,6 +170,7 @@ Limits: `MAX_MESSAGE_BYTES` (15 MiB), `MAX_RECIPIENTS` (20),
 `MAX_PERMANENT_PER_USER` (5), `MAX_CONNS_PER_IP` (10),
 `MAX_SMTP_CONNS_GLOBAL` (64), `MAX_SMTP_INFLIGHT_BYTES` (64 MiB),
 `MAX_MSGS_PER_IP_PER_MIN` (30), `MAX_SSE_PER_USER` (8),
+`MAX_PASSWORD_CONCURRENCY` (4, range 1–16),
 `MAX_FORWARD_BYTES` (5 MiB), `MAX_FORWARD_INFLIGHT_BYTES` (64 MiB),
 `MAX_RELAY_EMAILS_PER_DAY` (100).
 
@@ -220,6 +226,9 @@ label the port with `sudo semanage port -a -t email_proxy_backend_port_t -p tcp 
 - Ownership checks are deny-by-default; released addresses blackhole mail
   during the tombstone cooldown
 - Rate limits and byte budgets bound memory/CPU per IP and globally
+- In `AUTH_MODE=none`, anyone who can reach the HTTP port can subscribe to
+  `/api/events?address=<localpart>` and learn that mail arrived for that
+  address (metadata only, no message content)
 
 ## Development
 

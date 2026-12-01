@@ -61,6 +61,7 @@ fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Config> {
         max_smtp_inflight_bytes: 4 * 1024 * 1024,
         max_msgs_per_ip_per_min: 50,
         max_sse_per_user: 4,
+        max_password_concurrency: 4,
         max_forward_bytes: 512 * 1024,
         max_forward_inflight_bytes: 4 * 1024 * 1024,
         max_relay_emails_per_user_per_day: 100,
@@ -2617,7 +2618,7 @@ async fn auth_mode_none_allows_all_requests_without_headers() {
         );
     }
 
-    // Even with the internal token set, AUTH_MODE=none bypasses the gateway check.
+    // When INTERNAL_AUTH_TOKEN is set, AUTH_MODE=none still enforces it.
     let mut cfg_token = (*test_config(&dir)).clone();
     cfg_token.auth.mode = AuthMode::None;
     cfg_token.internal_auth_token = Some("secret".to_string());
@@ -2629,10 +2630,55 @@ async fn auth_mode_none_allows_all_requests_without_headers() {
         broadcast::channel::<MailEvent>(16).0,
         Arc::new(AtomicBool::new(true)),
     ));
+
+    // Missing header -> 401.
+    let resp = app_token
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/me")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong header -> 401.
+    let resp = app_token
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/me")
+                .header("x-internal-auth", "wrong")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Duplicated header -> 401.
+    let resp = app_token
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/me")
+                .header("x-internal-auth", "secret")
+                .header("x-internal-auth", "secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Exact matching header -> 200 with the anonymous identity.
     let resp = app_token
         .oneshot(
             Request::builder()
                 .uri("/api/me")
+                .header("x-internal-auth", "secret")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3032,4 +3078,360 @@ fn storage_stats_counters_never_drift() {
 
     // Sanity: the evicted message id is not the one we later deleted
     assert_ne!(third, "");
+}
+
+#[tokio::test]
+async fn auth_mode_none_password_lock_forwarding_end_to_end() {
+    let dir = TempDir::new().unwrap();
+    let relay_accept = Arc::new(AtomicBool::new(true));
+    let relay_received: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let relay_addr = spawn_mock_smtp_relay(relay_accept, relay_received.clone()).await;
+
+    let mut cfg = (*test_config(&dir)).clone();
+    cfg.auth.mode = AuthMode::None;
+    cfg.smtp_relay = Some(SmtpRelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: relay_addr.port(),
+        username: String::new(),
+        password: String::new(),
+        from: cfg.default_relay_from(),
+        tls_mode: "none".to_string(),
+    });
+    cfg.validate().unwrap();
+    let cfg = Arc::new(cfg);
+
+    let store = Store::open(cfg.clone()).unwrap();
+    let forwarder = Forwarder::new(cfg.clone());
+    let tls = Arc::new(RwLock::new(None));
+    let (events_tx, _) = broadcast::channel::<MailEvent>(32);
+    let now = Store::now_secs();
+    let anon = cfg.auth.anonymous_user_id.as_str();
+
+    store
+        .update_user_settings(
+            anon,
+            Some("default@gmail.com".to_string()),
+            false,
+            None,
+            false,
+            now,
+        )
+        .unwrap();
+
+    // Password-locked address with email override and forward_keep_copy = false.
+    let locked = store
+        .lock_address(anon, "Anonymous", "pwfwd", Some("s3cret!"), now)
+        .unwrap();
+    assert!(locked.locked);
+    assert!(locked.owned_by_me);
+
+    let updated = store
+        .update_address_forwarding(
+            anon,
+            "pwfwd",
+            ForwardingPatch {
+                forward_email_enabled: true,
+                forward_webhook_enabled: false,
+                forward_keep_copy: Some(false),
+                forward_email_override: Some("override@gmail.com".to_string()),
+                clear_email_override: false,
+                forward_webhook_override: None,
+                clear_webhook_override: false,
+            },
+            Some("s3cret!"),
+            now,
+        )
+        .unwrap();
+    assert!(updated.owned_by_me);
+    assert!(updated.forward_email_enabled);
+    assert!(!updated.forward_keep_copy);
+    assert_eq!(
+        updated.forward_email_override.as_deref(),
+        Some("override@gmail.com")
+    );
+    assert_eq!(
+        updated.effective_forward_email.as_deref(),
+        Some("override@gmail.com")
+    );
+
+    // Password gate is still enforced.
+    assert!(matches!(
+        store.get_inbox_with_password(anon, "pwfwd", None, now),
+        Err(StoreError::PasswordRequired)
+    ));
+    assert!(matches!(
+        store.get_inbox_with_password(anon, "pwfwd", Some("wrong"), now),
+        Err(StoreError::WrongPassword)
+    ));
+
+    let (view, _) = store
+        .get_inbox_with_password(anon, "pwfwd", Some("s3cret!"), now)
+        .unwrap();
+    assert!(view.owned_by_me);
+    assert!(view.forward_email_enabled);
+    assert!(!view.forward_keep_copy);
+    assert_eq!(
+        view.effective_forward_email.as_deref(),
+        Some("override@gmail.com")
+    );
+
+    match store.resolve_delivery_plan("pwfwd", now).unwrap() {
+        DeliveryPlan::Deliver {
+            owner_id,
+            no_store,
+            forward_email_enabled,
+            forward_email_target,
+            ..
+        } => {
+            assert_eq!(owner_id, None);
+            assert!(forward_email_enabled);
+            assert_eq!(forward_email_target.as_deref(), Some("override@gmail.com"));
+            assert!(no_store);
+        }
+        DeliveryPlan::Blackhole => panic!("expected Deliver plan"),
+    }
+
+    // Second password-locked address falls back to anonymous_user_id defaults.
+    store
+        .lock_address(anon, "Anonymous", "pwdef", Some("pass1234"), now)
+        .unwrap();
+    store
+        .update_address_forwarding(
+            anon,
+            "pwdef",
+            ForwardingPatch {
+                forward_email_enabled: true,
+                forward_webhook_enabled: false,
+                forward_keep_copy: Some(true),
+                forward_email_override: None,
+                clear_email_override: false,
+                forward_webhook_override: None,
+                clear_webhook_override: false,
+            },
+            Some("pass1234"),
+            now,
+        )
+        .unwrap();
+    match store.resolve_delivery_plan("pwdef", now).unwrap() {
+        DeliveryPlan::Deliver {
+            owner_id,
+            no_store,
+            forward_email_enabled,
+            forward_email_target,
+            ..
+        } => {
+            assert_eq!(owner_id, None);
+            assert!(forward_email_enabled);
+            assert_eq!(forward_email_target.as_deref(), Some("default@gmail.com"));
+            assert!(!no_store);
+        }
+        DeliveryPlan::Blackhole => panic!("expected Deliver plan"),
+    }
+
+    // End-to-end SMTP delivery to pwfwd: forwarded via relay and not stored.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_addr = listener.local_addr().unwrap();
+    let srv_cfg = cfg.clone();
+    let srv_store = store.clone();
+    let srv_events = events_tx.clone();
+    let srv_fwd = forwarder.clone();
+    tokio::spawn(async move {
+        let _ = smtp::serve(listener, srv_cfg, srv_store, tls, srv_events, srv_fwd).await;
+    });
+
+    let raw = "From: Sender <s@example.com>\r\nSubject: None Mode Fwd\r\n\r\nBody text";
+    let reply = send_smtp_message(smtp_addr, "s@example.com", &["pwfwd@example.org"], raw).await;
+    assert!(reply.starts_with("250 "));
+
+    let rec = relay_received.lock().unwrap();
+    assert_eq!(rec.len(), 1);
+    assert!(rec[0].contains("override@gmail.com"));
+
+    let (_, msgs) = store
+        .get_inbox_with_password(anon, "pwfwd", Some("s3cret!"), Store::now_secs())
+        .unwrap();
+    assert!(msgs.is_empty());
+}
+
+#[test]
+fn auth_mode_none_password_lock_cap_enforced() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = (*test_config(&dir)).clone();
+    cfg.auth.mode = AuthMode::None;
+    cfg.max_locks_per_user = 3;
+    let cfg = Arc::new(cfg);
+    let store = Store::open(cfg.clone()).unwrap();
+    let now = Store::now_secs();
+    let anon = cfg.auth.anonymous_user_id.as_str();
+
+    // 1. Existing unlocked address locked with password.
+    let raw = sample_raw_mail("Hi", "<p>hi</p>");
+    store
+        .ingest_message("existing1", "a@b.test", "existing1@example.org", &raw, now)
+        .unwrap();
+    store
+        .lock_address(anon, "Anonymous", "existing1", Some("pass1234"), now)
+        .unwrap();
+
+    // 2. Brand-new address locked with password.
+    store
+        .lock_address(anon, "Anonymous", "newlock1", Some("pass1234"), now)
+        .unwrap();
+
+    // 3. Generated address locked with password (hits cap 3/3).
+    let generated = store
+        .generate_address(anon, "Anonymous", "short", true, Some("pass1234"), now)
+        .unwrap();
+    assert!(generated.locked);
+
+    // 4. All three creation paths now hit LockLimitReached.
+    assert!(matches!(
+        store.lock_address(anon, "Anonymous", "newlock2", Some("pass1234"), now),
+        Err(StoreError::LockLimitReached)
+    ));
+    store
+        .ingest_message("existing2", "a@b.test", "existing2@example.org", &raw, now)
+        .unwrap();
+    assert!(matches!(
+        store.lock_address(anon, "Anonymous", "existing2", Some("pass1234"), now),
+        Err(StoreError::LockLimitReached)
+    ));
+    assert!(matches!(
+        store.generate_address(anon, "Anonymous", "short", true, Some("pass1234"), now),
+        Err(StoreError::LockLimitReached)
+    ));
+
+    // Relocking an already-counted address must not double-count.
+    store
+        .lock_address(anon, "Anonymous", "newlock1", Some("pass1234"), now + 10)
+        .unwrap();
+
+    // Deleting one frees a slot.
+    store
+        .delete_address(anon, "newlock1", Some("pass1234"), now + 10)
+        .unwrap();
+    store
+        .lock_address(anon, "Anonymous", "newlock2", Some("pass1234"), now + 10)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn auth_mode_none_password_concurrency_is_bounded() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = (*test_config(&dir)).clone();
+    cfg.auth.mode = AuthMode::None;
+    cfg.max_password_concurrency = 2;
+    cfg.max_locks_per_user = 20;
+    cfg.validate().unwrap();
+    let cfg = Arc::new(cfg);
+
+    let store = Store::open(cfg.clone()).unwrap();
+    let (events_tx, _) = broadcast::channel::<MailEvent>(16);
+    let app = http::router(AppState::new(
+        cfg.clone(),
+        store.clone(),
+        Forwarder::new(cfg.clone()),
+        events_tx,
+        Arc::new(AtomicBool::new(true)),
+    ));
+
+    // 16 concurrent lock-with-password requests.
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/addresses/pwcap-{i}/lock"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"secret-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap(), StatusCode::OK);
+    }
+    let peak_after_lock = store.password_concurrency_peak();
+    assert!(peak_after_lock >= 1);
+    assert!(
+        peak_after_lock <= 2,
+        "peak password concurrency {peak_after_lock} exceeded limit 2"
+    );
+
+    // 16 concurrent wrong-password verification requests.
+    let mut verify_handles = Vec::new();
+    for _ in 0..16 {
+        let app = app.clone();
+        verify_handles.push(tokio::spawn(async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/addresses/pwcap-0")
+                    .header("x-inbox-password", "wrong-password")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }));
+    }
+    for h in verify_handles {
+        assert_eq!(h.await.unwrap(), StatusCode::FORBIDDEN);
+    }
+    let peak_after_verify = store.password_concurrency_peak();
+    assert!(
+        peak_after_verify <= 2,
+        "peak password concurrency {peak_after_verify} exceeded limit 2"
+    );
+}
+
+#[test]
+fn auth_mode_none_non_loopback_bind_guard() {
+    let dir = TempDir::new().unwrap();
+
+    for bind in [
+        "127.0.0.1:18025",
+        "127.0.1.1:8080",
+        "[::1]:18025",
+        "localhost:18025",
+    ] {
+        let mut cfg = (*test_config(&dir)).clone();
+        cfg.auth.mode = AuthMode::None;
+        cfg.http_bind = bind.to_string();
+        assert!(cfg.validate().is_ok(), "loopback bind {bind} must pass");
+    }
+
+    for bind in ["0.0.0.0:18025", "[::]:18025", "192.168.1.10:18025"] {
+        let mut cfg = (*test_config(&dir)).clone();
+        cfg.auth.mode = AuthMode::None;
+        cfg.http_bind = bind.to_string();
+        let err = cfg
+            .validate()
+            .expect_err("non-loopback bind must be rejected");
+        assert!(err.contains("AUTH_MODE=none"));
+        assert!(err.contains("AUTH_NONE_ALLOW_NON_LOOPBACK"));
+
+        cfg.auth.allow_non_loopback = true;
+        assert!(
+            cfg.validate().is_ok(),
+            "non-loopback bind {bind} must pass with override"
+        );
+    }
+
+    // MAX_PASSWORD_CONCURRENCY bounds check.
+    let mut cfg = (*test_config(&dir)).clone();
+    cfg.max_password_concurrency = 0;
+    assert!(cfg.validate().is_err());
+    cfg.max_password_concurrency = 17;
+    assert!(cfg.validate().is_err());
+    cfg.max_password_concurrency = 1;
+    assert!(cfg.validate().is_ok());
+    cfg.max_password_concurrency = 16;
+    assert!(cfg.validate().is_ok());
 }

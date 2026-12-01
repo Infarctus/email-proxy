@@ -52,6 +52,8 @@ pub struct AuthConfig {
     /// Fixed identity used by `AuthMode::None`.
     pub anonymous_user_id: String,
     pub anonymous_user_name: String,
+    /// Escape hatch allowing `AUTH_MODE=none` on a non-loopback HTTP bind.
+    pub allow_non_loopback: bool,
 }
 
 impl Default for AuthConfig {
@@ -63,6 +65,7 @@ impl Default for AuthConfig {
             internal_header: "X-Internal-Auth".to_string(),
             anonymous_user_id: "anonymous".to_string(),
             anonymous_user_name: "Anonymous".to_string(),
+            allow_non_loopback: false,
         }
     }
 }
@@ -96,6 +99,7 @@ impl AuthConfig {
         if let Ok(name) = env::var("AUTH_ANONYMOUS_USER_NAME") {
             auth.anonymous_user_name = name.trim().to_string();
         }
+        auth.allow_non_loopback = env_bool("AUTH_NONE_ALLOW_NON_LOOPBACK");
         auth
     }
 
@@ -197,6 +201,7 @@ pub struct Config {
     pub max_smtp_inflight_bytes: usize,
     pub max_msgs_per_ip_per_min: usize,
     pub max_sse_per_user: usize,
+    pub max_password_concurrency: usize,
 
     // Forwarding limits & outbound SMTP relay
     pub max_forward_bytes: usize,
@@ -264,6 +269,7 @@ impl Config {
             max_smtp_inflight_bytes: env_usize("MAX_SMTP_INFLIGHT_BYTES", 64 * 1024 * 1024),
             max_msgs_per_ip_per_min: env_usize("MAX_MSGS_PER_IP_PER_MIN", 30),
             max_sse_per_user: env_usize("MAX_SSE_PER_USER", 8),
+            max_password_concurrency: env_usize("MAX_PASSWORD_CONCURRENCY", 4),
             max_forward_bytes: env_usize("MAX_FORWARD_BYTES", 5 * 1024 * 1024),
             max_forward_inflight_bytes: env_usize("MAX_FORWARD_INFLIGHT_BYTES", 64 * 1024 * 1024),
             max_relay_emails_per_user_per_day: env_usize("MAX_RELAY_EMAILS_PER_DAY", 100),
@@ -329,6 +335,15 @@ impl Config {
 
     pub fn validate(&self) -> Result<(), String> {
         self.auth.validate()?;
+        if self.auth.mode == AuthMode::None
+            && !self.auth.allow_non_loopback
+            && !is_loopback_bind(&self.http_bind)
+        {
+            return Err(format!(
+                "AUTH_MODE=none refuses non-loopback HTTP_BIND '{}'; bind to 127.0.0.1/::1/localhost or set AUTH_NONE_ALLOW_NON_LOOPBACK=1",
+                self.http_bind
+            ));
+        }
         if !is_valid_dns_name(&self.mail_domain) {
             return Err(format!("invalid MAIL_DOMAIN '{}'", self.mail_domain));
         }
@@ -379,6 +394,9 @@ impl Config {
         }
         if self.max_sse_per_user == 0 {
             return Err("MAX_SSE_PER_USER must be >= 1".to_string());
+        }
+        if !(1..=16).contains(&self.max_password_concurrency) {
+            return Err("MAX_PASSWORD_CONCURRENCY must be between 1 and 16".to_string());
         }
         if self.max_smtp_conns_global == 0 {
             return Err("MAX_SMTP_CONNS_GLOBAL must be >= 1".to_string());
@@ -448,6 +466,31 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let host = if let Some(rest) = bind.strip_prefix('[') {
+        rest.split_once("]:").map(|(h, _)| h)
+    } else {
+        bind.rsplit_once(':').map(|(h, _)| h)
+    };
+    let Some(host) = host else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn env_bool(key: &str) -> bool {
+    env::var(key)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 fn env_usize(key: &str, default: usize) -> usize {
