@@ -14,11 +14,16 @@ export async function loadAddresses(): Promise<void> {
 }
 
 export function renderAddrCard(a: AddressView): string {
-  const fwdActive = a.forward_email_enabled || a.forward_webhook_enabled;
+  const emailFeature = !!(state.me && state.me.email_forwarding_enabled);
+  const discordFeature = !!(state.me && state.me.discord_forwarding_enabled);
+  const anyFwdFeature = emailFeature || discordFeature;
+  const emailActive = emailFeature && a.forward_email_enabled;
+  const discordActive = discordFeature && a.forward_webhook_enabled;
+  const fwdActive = emailActive || discordActive;
   const noStore = fwdActive && !a.forward_keep_copy;
   const fwdBadges: string[] = [];
-  if (a.forward_email_enabled) fwdBadges.push('Email');
-  if (a.forward_webhook_enabled) fwdBadges.push('Discord');
+  if (emailActive) fwdBadges.push('Email');
+  if (discordActive) fwdBadges.push('Discord');
 
   const statusLine = noStore
     ? `<span class="badge perm">No-copy → ${esc(fwdBadges.join('+'))}</span>`
@@ -27,7 +32,7 @@ export function renderAddrCard(a: AddressView): string {
   const permTtl = state.me
     ? `${state.me.permanent_unread_ttl_days}d / ${state.me.permanent_read_ttl_hours}h`
     : '7d / 24h';
-  const rightMeta = a.last_forward_error
+  const rightMeta = anyFwdFeature && a.last_forward_error
     ? `<span class="badge err" title="${esc(a.last_forward_error)}">Fwd err</span>`
     : a.is_permanent
       ? (fwdActive && a.last_forward_at ? `<span>fwd ${fmtAgo(a.last_forward_at)}</span>` : `<span>${esc(permTtl)}</span>`)

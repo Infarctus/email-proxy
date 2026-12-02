@@ -27,8 +27,10 @@ dependencies beyond the OS.
   and permanent slots
 - Automatic retention: unread/read TTLs, extension on open, tombstone
   cooldown after releasing an address (no mail leaks to the next user)
-- Forwarding to an email address (via authenticated SMTP relay) and/or a
-  Discord webhook, with daily quotas and loop prevention
+- Forwarding to an email address (via authenticated SMTP relay, with per-account
+  recipient confirmation & permanent opt-out) and/or a Discord webhook, with
+  daily quotas, loop prevention, and feature toggles to disable either channel
+  completely
 - HTML mail rendered sanitized (ammonia) inside a sandboxed iframe; remote
   images blocked unless explicitly enabled
 - Quotas and anti-DoS limits everywhere: message size, per-address caps,
@@ -228,7 +230,7 @@ Retention (file section `[retention]`, durations): `UNREAD_TTL_SECS` (24h),
 `TOMBSTONE_TTL_SECS` (90d), `LOCK_DURATION_SECS` (7d),
 `MAX_LOCK_HORIZON_SECS` (7d).
 
-Limits (`[limits]` and `[limits.forwarding]`, sizes):
+Limits (`[limits]` and `[forwarding]`, sizes):
 `MAX_MESSAGE_BYTES` (15 MiB), `MAX_RECIPIENTS` (20),
 `MAX_TOTAL_BYTES` (1 GiB), `MAX_UNCLAIMED_BYTES` (256 MiB),
 `MAX_UNCLAIMED_MESSAGES` (500), `MAX_MESSAGES_PER_ADDRESS` (100),
@@ -240,10 +242,20 @@ Limits (`[limits]` and `[limits.forwarding]`, sizes):
 `MAX_FORWARD_BYTES` (5 MiB), `MAX_FORWARD_INFLIGHT_BYTES` (64 MiB),
 `MAX_RELAY_EMAILS_PER_DAY` (100).
 
+Forwarding toggles & verification (file section `[forwarding]`):
+- `ENABLE_EMAIL_FORWARDING` (`true`) — set to `false` to completely remove email forwarding from the UI, API (`404`), and SMTP delivery.
+- `ENABLE_DISCORD_FORWARDING` (`true`) — set to `false` to completely remove Discord webhook forwarding from the UI, API (`404`), and SMTP delivery. When both are `false`, all forwarding endpoints return `404` and all forwarding controls are hidden.
+- `VERIFY_TOKEN_TTL_SECS` (`86400`, 24h) — expiry of email-forwarding confirmation links.
+- `MAX_VERIFY_EMAILS_PER_DAY` (`10`) — per-user daily cap on confirmation emails.
+
+Email forwarding requires per-account recipient opt-in: saving a new destination email sends a confirmation email linking to `PUBLIC_ORIGIN/forward/verify?token=...` where the recipient can **confirm** (scoped only to the requesting account; other accounts are never informed and must confirm independently) or **permanently refuse** (blocks all future confirmation and forwarded emails to that address from this server without disclosing refusal to requesters). Make sure your reverse proxy leaves `GET`/`POST /forward/verify` unauthenticated (see `deploy/` examples). Note: when upgrading an existing database to schema v6, previously configured forwarding emails pause safely into inbox storage until confirmed once.
+
 Outbound relay (`[relay]`, optional, enables email forwarding): `SMTP_RELAY_HOST`,
 `SMTP_RELAY_PORT` (587), `SMTP_RELAY_TLS` (`starttls` or `smtps`),
 `SMTP_RELAY_USER`, `SMTP_RELAY_PASS`, `SMTP_RELAY_FROM`. The relay is inactive
-until a host is set, whether it comes from the file or the environment.
+until a host is set and email forwarding is enabled, whether those come from the
+file or the environment: `ENABLE_EMAIL_FORWARDING=0` discards the whole relay
+configuration.
 
 ## Production deployment
 

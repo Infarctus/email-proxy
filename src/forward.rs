@@ -17,6 +17,7 @@ use crate::mime::{self, ForwardParts};
 use crate::store::{QuotaGuard, Store};
 
 const MAX_FORWARDS_PER_USER_PER_MIN: usize = 20;
+const MAX_CONCURRENT_VERIFY_EMAILS: usize = 16;
 const SINGLE_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
@@ -65,17 +66,17 @@ impl Header for XOriginalFrom {
 }
 
 #[derive(Clone)]
-struct AutoSubmitted;
+struct AutoSubmitted(&'static str);
 
 impl Header for AutoSubmitted {
     fn name() -> HeaderName {
         HeaderName::new_from_ascii_str("Auto-Submitted")
     }
     fn parse(_s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Self)
+        Ok(Self("auto-forwarded"))
     }
     fn display(&self) -> HeaderValue {
-        HeaderValue::new(Self::name(), "auto-forwarded".to_string())
+        HeaderValue::new(Self::name(), self.0.to_string())
     }
 }
 
@@ -136,6 +137,8 @@ pub struct Forwarder {
     /// message (up to MAX_FORWARD_BYTES), so the queue is sized to never pin
     /// more than the in-flight byte budget.
     bg_slots: Arc<Semaphore>,
+    /// Bounds concurrent background verification emails.
+    verify_slots: Arc<Semaphore>,
     user_rate: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
 }
 
@@ -151,7 +154,7 @@ impl Forwarder {
             .build()
             .expect("failed to build reqwest client");
 
-        let smtp_transport =
+        let smtp_transport = if config.enable_email_forwarding {
             config
                 .smtp_relay
                 .as_ref()
@@ -170,7 +173,10 @@ impl Forwarder {
                         tracing::error!(error = %e, "Failed to initialize SMTP relay transport");
                         None
                     }
-                });
+                })
+        } else {
+            None
+        };
 
         let kib_permits = (config.max_forward_inflight_bytes / 1024).max(1024);
         let bg_slots = (config.max_forward_inflight_bytes / config.max_forward_bytes).max(8);
@@ -181,6 +187,7 @@ impl Forwarder {
             smtp_transport,
             byte_budget: Arc::new(Semaphore::new(kib_permits)),
             bg_slots: Arc::new(Semaphore::new(bg_slots)),
+            verify_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFY_EMAILS)),
             user_rate: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -192,8 +199,12 @@ impl Forwarder {
         self.bg_slots.clone().try_acquire_owned().ok()
     }
 
+    pub fn try_reserve_verify_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.verify_slots.clone().try_acquire_owned().ok()
+    }
+
     pub fn is_relay_configured(&self) -> bool {
-        self.smtp_transport.is_some()
+        self.config.enable_email_forwarding && self.smtp_transport.is_some()
     }
 
     fn check_user_rate(&self, user_id: &str) -> bool {
@@ -236,6 +247,9 @@ impl Forwarder {
         forward_webhook_target: Option<&str>,
         raw: Arc<Vec<u8>>,
     ) -> ForwardOutcome {
+        let forward_email_enabled = forward_email_enabled && self.config.enable_email_forwarding;
+        let forward_webhook_enabled =
+            forward_webhook_enabled && self.config.enable_discord_forwarding;
         if !forward_email_enabled && !forward_webhook_enabled {
             return ForwardOutcome {
                 all_succeeded: true,
@@ -319,29 +333,54 @@ impl Forwarder {
                     );
                 }
                 Some(dest) => {
-                    let st_res = store.clone();
-                    let uid_res = owner_id.to_string();
-                    let reserved = tokio::task::spawn_blocking(move || {
-                        st_res.reserve_relay_quota(&uid_res, now)
+                    // Defense-in-depth: re-check per-account verification & refusal right before send.
+                    let st_ver = store.clone();
+                    let uid_ver = owner_id.to_string();
+                    let dest_ver = dest.to_string();
+                    let is_verified = tokio::task::spawn_blocking(move || {
+                        st_ver.is_email_verified_for_user(&uid_ver, &dest_ver)
                     })
                     .await;
-                    match reserved {
-                        Ok(Ok(Some(day_key))) => {
-                            let guard =
-                                QuotaGuard::new(store.clone(), owner_id.to_string(), day_key);
-                            match self.send_relay_email(dest, envelope_to, &parts).await {
-                                Ok(()) => guard.disarm(),
-                                Err(e) => {
-                                    guard.refund_now().await;
-                                    errors.push(format!("Email: {e}"));
+                    match is_verified {
+                        Ok(Ok(true)) => {
+                            let st_res = store.clone();
+                            let uid_res = owner_id.to_string();
+                            let reserved = tokio::task::spawn_blocking(move || {
+                                st_res.reserve_relay_quota(&uid_res, now)
+                            })
+                            .await;
+                            match reserved {
+                                Ok(Ok(Some(day_key))) => {
+                                    let guard = QuotaGuard::new(
+                                        store.clone(),
+                                        owner_id.to_string(),
+                                        day_key,
+                                    );
+                                    match self.send_relay_email(dest, envelope_to, &parts).await {
+                                        Ok(()) => guard.disarm(),
+                                        Err(e) => {
+                                            guard.refund_now().await;
+                                            errors.push(format!("Email: {e}"));
+                                        }
+                                    }
+                                }
+                                Ok(Ok(None)) => {
+                                    errors.push(
+                                        "Daily outbound email relay quota reached".to_string(),
+                                    );
+                                }
+                                _ => {
+                                    errors.push(
+                                        "Email: failed to verify daily relay quota".to_string(),
+                                    );
                                 }
                             }
                         }
-                        Ok(Ok(None)) => {
-                            errors.push("Daily outbound email relay quota reached".to_string());
+                        Ok(Ok(false)) => {
+                            errors.push("Email: destination email is not confirmed".to_string());
                         }
                         _ => {
-                            errors.push("Email: failed to verify daily relay quota".to_string());
+                            errors.push("Email: failed to check confirmation status".to_string());
                         }
                     }
                 }
@@ -410,6 +449,74 @@ impl Forwarder {
         };
         self.send_relay_email(&valid, &format!("test@{}", self.config.mail_domain), &parts)
             .await
+    }
+
+    pub async fn send_verification_email(
+        &self,
+        dest_email: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        let Some((transport, relay_from)) = &self.smtp_transport else {
+            return Err("SMTP relay is not configured (set SMTP_RELAY_HOST)".to_string());
+        };
+        let valid_dest = Store::validate_forward_email(dest_email, &self.config.mail_domain)
+            .map_err(|e| e.to_string())?;
+        let to_mailbox: Mailbox = valid_dest
+            .parse()
+            .map_err(|_| "Invalid destination email".to_string())?;
+        let from_addr: lettre::Address = relay_from
+            .parse()
+            .map_err(|_| "Invalid SMTP_RELAY_FROM address".to_string())?;
+        let from_mailbox = Mailbox::new(Some("Email Proxy".to_string()), from_addr);
+
+        let origin = self.config.public_origin.trim().trim_end_matches('/');
+        let confirm_url = format!("{origin}/forward/verify?token={token}");
+        let refuse_url = format!("{origin}/forward/verify?token={token}&action=refuse");
+        let domain = &self.config.mail_domain;
+        let ttl_label = format_verify_ttl(self.config.verify_token_ttl_secs);
+
+        let text_body = format!(
+            "An account on {domain} requested to forward incoming emails to {valid_dest}.\n\n\
+             To accept and allow email forwarding to this address, open the link below:\n\
+             {confirm_url}\n\n\
+             If you did not request this, you can ignore this message (the link expires in {ttl_label}),\n\
+             or permanently refuse all forwarding and confirmation emails from {domain}:\n\
+             {refuse_url}\n"
+        );
+
+        let esc_domain = html_escape(domain);
+        let esc_dest = html_escape(&valid_dest);
+        let esc_confirm = html_escape(&confirm_url);
+        let esc_refuse = html_escape(&refuse_url);
+        let esc_ttl = html_escape(&ttl_label);
+
+        let html_body = format!(
+            "<!doctype html><html><body style=\"font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#111827;max-width:560px;margin:24px auto;padding:0 16px\">\
+             <h2 style=\"margin:0 0 12px\">Confirm email forwarding</h2>\
+             <p>An account on <strong>{esc_domain}</strong> requested to forward incoming emails to <code>{esc_dest}</code>.</p>\
+             <p style=\"margin:20px 0\"><a href=\"{esc_confirm}\" style=\"display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600\">Review &amp; confirm forwarding</a></p>\
+             <p style=\"color:#4b5563;font-size:13px\">This link expires in {esc_ttl}. If you did not expect this email, you can safely ignore it, or <a href=\"{esc_refuse}\" style=\"color:#dc2626\">permanently refuse all emails from {esc_domain}</a>.</p>\
+             </body></html>"
+        );
+
+        let email = Message::builder()
+            .from(from_mailbox)
+            .to(to_mailbox)
+            .subject(format!("Confirm email forwarding for {domain}"))
+            .header(XEmailProxyForwarded)
+            .header(AutoSubmitted("auto-generated"))
+            .multipart(MultiPart::alternative_plain_html(text_body, html_body))
+            .map_err(|e| format!("Failed to build verification email: {e}"))?;
+
+        tokio::time::timeout(SINGLE_FORWARD_TIMEOUT, transport.send(email))
+            .await
+            .map_err(|_| "SMTP relay timed out".to_string())?
+            .map_err(|e| {
+                tracing::warn!(error = %e, "Outbound SMTP relay verification email send failed");
+                "SMTP relay error".to_string()
+            })?;
+
+        Ok(())
     }
 
     async fn send_discord_webhook(
@@ -571,7 +678,7 @@ pub(crate) fn build_forwarded_email(
         .subject(subject)
         .header(XEmailProxyForwarded)
         .header(XOriginalTo(orig_to))
-        .header(AutoSubmitted);
+        .header(AutoSubmitted("auto-forwarded"));
 
     if !orig_from.is_empty() {
         builder = builder.header(XOriginalFrom(orig_from));
@@ -655,4 +762,41 @@ fn build_smtp_transport(
     }
 
     Ok(builder.build())
+}
+
+pub(crate) fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_verify_ttl(secs: i64) -> String {
+    if secs >= 3600 && secs % 3600 == 0 {
+        let h = secs / 3600;
+        if h == 1 {
+            "1 hour".to_string()
+        } else {
+            format!("{h} hours")
+        }
+    } else if secs >= 60 && secs % 60 == 0 {
+        let m = secs / 60;
+        if m == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{m} minutes")
+        }
+    } else if secs == 1 {
+        "1 second".to_string()
+    } else {
+        format!("{secs} seconds")
+    }
 }

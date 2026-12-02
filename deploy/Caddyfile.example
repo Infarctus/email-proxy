@@ -13,20 +13,32 @@
 # Generate a password hash with: caddy hash-password --plaintext 'your-password'
 # Each Basic Auth username becomes an isolated email-proxy user via {http.auth.user.id}.
 inbox.example.org {
-    basic_auth {
-        alice $2a$14$replace_with_caddy_hash_password_output
-        # bob $2a$14$another_user_hash
+    # Public email-forwarding confirmation / permanent-refusal page (no auth).
+    handle /forward/verify {
+        reverse_proxy 127.0.0.1:18025 {
+            header_up -Authorization
+            header_up -X-Internal-Auth
+            header_up -X-Auth-User
+            header_up -X-Auth-Name
+        }
     }
 
-    reverse_proxy 127.0.0.1:18025 {
-        # Flush immediately so SSE live updates (/api/events) are not buffered.
-        flush_interval -1
+    handle {
+        basic_auth {
+            alice $2a$14$replace_with_caddy_hash_password_output
+            # bob $2a$14$another_user_hash
+        }
 
-        # Strip Basic Auth credentials and overwrite identity headers so clients cannot spoof them.
-        header_up -Authorization
-        header_up X-Internal-Auth {$INTERNAL_AUTH_TOKEN}
-        header_up X-Auth-User {http.auth.user.id}
-        header_up X-Auth-Name {http.auth.user.id}
+        reverse_proxy 127.0.0.1:18025 {
+            # Flush immediately so SSE live updates (/api/events) are not buffered.
+            flush_interval -1
+
+            # Strip Basic Auth credentials and overwrite identity headers so clients cannot spoof them.
+            header_up -Authorization
+            header_up X-Internal-Auth {$INTERNAL_AUTH_TOKEN}
+            header_up X-Auth-User {http.auth.user.id}
+            header_up X-Auth-Name {http.auth.user.id}
+        }
     }
 }
 
@@ -43,18 +55,28 @@ inbox.example.org {
 # `request_header`).
 #
 # inbox.example.org {
-#     route {
-#         request_header -Remote-User
-#         request_header -Remote-Name
-#
-#         forward_auth authelia:9091 {
-#             uri /api/authz/forward-auth
-#             copy_headers Remote-User Remote-Name
-#         }
-#
+#     handle /forward/verify {
 #         reverse_proxy email-proxy:18025 {
-#             flush_interval -1
-#             header_up X-Internal-Auth {$INTERNAL_AUTH_TOKEN}
+#             header_up -Remote-User
+#             header_up -Remote-Name
+#             header_up -X-Internal-Auth
+#         }
+#     }
+#
+#     handle {
+#         route {
+#             request_header -Remote-User
+#             request_header -Remote-Name
+#
+#             forward_auth authelia:9091 {
+#                 uri /api/authz/forward-auth
+#                 copy_headers Remote-User Remote-Name
+#             }
+#
+#             reverse_proxy email-proxy:18025 {
+#                 flush_interval -1
+#                 header_up X-Internal-Auth {$INTERNAL_AUTH_TOKEN}
+#             }
 #         }
 #     }
 # }

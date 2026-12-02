@@ -240,6 +240,10 @@ pub const ENV_KEYS: &[&str] = &[
     "MAX_SSE_PER_USER",
     "MAX_PASSWORD_CONCURRENCY",
     // Forwarding
+    "ENABLE_EMAIL_FORWARDING",
+    "ENABLE_DISCORD_FORWARDING",
+    "VERIFY_TOKEN_TTL_SECS",
+    "MAX_VERIFY_EMAILS_PER_DAY",
     "MAX_FORWARD_BYTES",
     "MAX_FORWARD_INFLIGHT_BYTES",
     "MAX_RELAY_EMAILS_PER_DAY",
@@ -298,7 +302,11 @@ pub struct Config {
     pub max_sse_per_user: usize,
     pub max_password_concurrency: usize,
 
-    // Forwarding limits & outbound SMTP relay
+    // Forwarding feature toggles, verification & outbound SMTP relay
+    pub enable_email_forwarding: bool,
+    pub enable_discord_forwarding: bool,
+    pub verify_token_ttl_secs: i64,
+    pub max_verify_emails_per_user_per_day: usize,
     pub max_forward_bytes: usize,
     pub max_forward_inflight_bytes: usize,
     pub max_relay_emails_per_user_per_day: usize,
@@ -409,7 +417,23 @@ impl Config {
         );
 
         let auth = AuthConfig::resolve(env, &file.auth)?;
-        let smtp_relay = Self::relay(env, file.relay.as_ref(), &mail_domain);
+        let enable_email_forwarding = pick(
+            env.flag("ENABLE_EMAIL_FORWARDING")?,
+            file.forwarding.email_enabled,
+            || true,
+        );
+        let enable_discord_forwarding = pick(
+            env.flag("ENABLE_DISCORD_FORWARDING")?,
+            file.forwarding.discord_enabled,
+            || true,
+        );
+        // No relay is configured when email forwarding is turned off, so a
+        // stray relay block cannot re-enable it.
+        let smtp_relay = if enable_email_forwarding {
+            Self::relay(env, file.relay.as_ref(), &mail_domain)
+        } else {
+            None
+        };
 
         Ok(Self {
             mail_domain,
@@ -572,22 +596,37 @@ impl Config {
             max_forward_bytes: pick(
                 env.usize("MAX_FORWARD_BYTES"),
                 file_bytes_usize(
-                    "limits.forwarding.max_forward_bytes",
-                    file.limits.forwarding.max_forward_bytes.as_ref(),
+                    "forwarding.max_forward_bytes",
+                    file.forwarding.max_forward_bytes.as_ref(),
                 )?,
                 || 5 * 1024 * 1024,
             ),
             max_forward_inflight_bytes: pick(
                 env.usize("MAX_FORWARD_INFLIGHT_BYTES"),
                 file_bytes_usize(
-                    "limits.forwarding.max_forward_inflight_bytes",
-                    file.limits.forwarding.max_forward_inflight_bytes.as_ref(),
+                    "forwarding.max_forward_inflight_bytes",
+                    file.forwarding.max_forward_inflight_bytes.as_ref(),
                 )?,
                 || 64 * 1024 * 1024,
             ),
+            enable_email_forwarding,
+            enable_discord_forwarding,
+            verify_token_ttl_secs: pick(
+                env.i64("VERIFY_TOKEN_TTL_SECS"),
+                file_secs(
+                    "forwarding.verify_token_ttl",
+                    file.forwarding.verify_token_ttl.as_ref(),
+                )?,
+                || 24 * 3600,
+            ),
+            max_verify_emails_per_user_per_day: pick(
+                env.usize("MAX_VERIFY_EMAILS_PER_DAY"),
+                file.forwarding.max_verify_emails_per_day,
+                || 10,
+            ),
             max_relay_emails_per_user_per_day: pick(
                 env.usize("MAX_RELAY_EMAILS_PER_DAY"),
-                file.limits.forwarding.max_relay_emails_per_day,
+                file.forwarding.max_relay_emails_per_day,
                 || 100,
             ),
             smtp_relay,
@@ -659,6 +698,14 @@ impl Config {
             .unwrap_or_else(|| format!("forward@{}", self.mail_domain))
     }
 
+    pub fn any_forwarding_enabled(&self) -> bool {
+        self.enable_email_forwarding || self.enable_discord_forwarding
+    }
+
+    pub fn is_relay_active(&self) -> bool {
+        self.enable_email_forwarding && self.smtp_relay.is_some()
+    }
+
     pub fn permanent_slots_enabled(&self) -> bool {
         // Permanent slots are meaningless without per-user identities:
         // with AUTH_MODE=none everyone shares one anonymous identity.
@@ -666,6 +713,9 @@ impl Config {
     }
 
     pub fn relay_from_local_part_on_domain(&self) -> Option<String> {
+        if !self.enable_email_forwarding {
+            return None;
+        }
         let relay = self.smtp_relay.as_ref()?;
         let (lp, dom) = relay.from.trim().rsplit_once('@')?;
         if dom.eq_ignore_ascii_case(&self.mail_domain) {
@@ -691,6 +741,18 @@ impl Config {
         }
         if !is_valid_dns_name(&self.smtp_hostname) {
             return Err(format!("invalid SMTP_HOSTNAME '{}'", self.smtp_hostname));
+        }
+        let origin = self.public_origin.trim();
+        if (!origin.starts_with("https://") && !origin.starts_with("http://"))
+            || origin.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!(
+                "invalid PUBLIC_ORIGIN '{}': must start with https:// or http:// with no whitespace",
+                self.public_origin
+            ));
+        }
+        if self.verify_token_ttl_secs <= 0 {
+            return Err("VERIFY_TOKEN_TTL_SECS must be positive".to_string());
         }
         if self.unread_ttl_secs <= 0 || self.read_ttl_secs <= 0 {
             return Err("UNREAD_TTL_SECS and READ_TTL_SECS must be positive".to_string());
@@ -750,7 +812,9 @@ impl Config {
         {
             return Err("invalid forwarding byte limits".to_string());
         }
-        if let Some(relay) = &self.smtp_relay {
+        if self.enable_email_forwarding
+            && let Some(relay) = &self.smtp_relay
+        {
             if !is_valid_dns_name(&relay.host.to_ascii_lowercase()) {
                 return Err(format!("invalid SMTP_RELAY_HOST '{}'", relay.host));
             }
@@ -848,6 +912,27 @@ impl<'a> Env<'a> {
 
     fn usize(&self, key: &str) -> Option<usize> {
         self.raw(key).and_then(|value| value.parse().ok())
+    }
+
+    /// Strict flag: like main's `env_bool_default`, an unrecognised value is
+    /// an error rather than a silent false.
+    fn flag(&self, key: &str) -> Result<Option<bool>, ConfigError> {
+        let Some(raw) = self.raw(key) else {
+            return Ok(None);
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(Some(true)),
+            "0" | "false" | "no" | "off" => Ok(Some(false)),
+            other => Err(ConfigError::Invalid {
+                message: format!(
+                    "invalid {key} '{other}': expected true/false (or 1/0, yes/no, on/off)"
+                ),
+            }),
+        }
     }
 
     fn bool(&self, key: &str) -> Option<bool> {

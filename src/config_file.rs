@@ -72,6 +72,7 @@ pub struct FileConfig {
     pub security: SecuritySection,
     pub retention: RetentionSection,
     pub limits: LimitsSection,
+    pub forwarding: ForwardingSection,
     pub relay: Option<RelaySection>,
 }
 
@@ -145,12 +146,16 @@ pub struct LimitsSection {
     pub max_msgs_per_ip_per_min: Option<usize>,
     pub max_sse_per_user: Option<usize>,
     pub max_password_concurrency: Option<usize>,
-    pub forwarding: ForwardingSection,
 }
 
+/// Forwarding features, their verification mail and their quotas.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ForwardingSection {
+    pub email_enabled: Option<bool>,
+    pub discord_enabled: Option<bool>,
+    pub verify_token_ttl: Option<TimeSpan>,
+    pub max_verify_emails_per_day: Option<usize>,
     pub max_forward_bytes: Option<ByteSize>,
     pub max_forward_inflight_bytes: Option<ByteSize>,
     pub max_relay_emails_per_day: Option<usize>,

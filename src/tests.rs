@@ -17,7 +17,9 @@ use crate::forward::{self, Forwarder};
 use crate::http::{self, AppState, MailEvent, MailEventKind};
 use crate::mime::{self, AttachmentData, ForwardParts};
 use crate::smtp;
-use crate::store::{DeliveryPlan, ForwardingPatch, Store, StoreError};
+use crate::store::{
+    DeliveryPlan, ForwardingPatch, Store, StoreError, VerifyDecisionOutcome, VerifyPrep,
+};
 
 fn init_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -65,6 +67,10 @@ fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Config> {
         max_msgs_per_ip_per_min: 50,
         max_sse_per_user: 4,
         max_password_concurrency: 4,
+        enable_email_forwarding: true,
+        enable_discord_forwarding: true,
+        verify_token_ttl_secs: 24 * 3600,
+        max_verify_emails_per_user_per_day: 10,
         max_forward_bytes: 512 * 1024,
         max_forward_inflight_bytes: 4 * 1024 * 1024,
         max_relay_emails_per_user_per_day: 100,
@@ -72,6 +78,22 @@ fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Config> {
     };
     cfg.validate().unwrap();
     Arc::new(cfg)
+}
+
+fn verify_email_for_test(store: &Store, user_id: &str, email: &str, now: i64) {
+    match store
+        .prepare_email_verification(user_id, email, now)
+        .unwrap()
+    {
+        VerifyPrep::AlreadyVerified => {}
+        VerifyPrep::SendToken { token, .. } => {
+            assert!(matches!(
+                store.confirm_verification_token(&token, now + 1).unwrap(),
+                VerifyDecisionOutcome::Confirmed { .. }
+            ));
+        }
+        VerifyPrep::SuppressedRefused => panic!("unexpected permanent refusal in test setup"),
+    }
 }
 
 fn sample_raw_mail(subject: &str, html: &str) -> Vec<u8> {
@@ -556,8 +578,8 @@ fn forwarding_validation_ssrf_loops_and_plus_routing() {
             "111111",
             "john",
             ForwardingPatch {
-                forward_email_enabled: false,
-                forward_webhook_enabled: true,
+                forward_email_enabled: Some(false),
+                forward_webhook_enabled: Some(true),
                 forward_keep_copy: None,
                 forward_email_override: None,
                 clear_email_override: false,
@@ -1313,13 +1335,14 @@ fn settings_blank_string_does_not_wipe_saved_email() {
     store
         .create_permanent_address("111111", "Alice", Some("slot1"), "short", t0 + 3)
         .unwrap();
+    verify_email_for_test(&store, "111111", "override@gmail.com", t0 + 3);
     let a1 = store
         .update_address_forwarding(
             "111111",
             "slot1",
             ForwardingPatch {
-                forward_email_enabled: true,
-                forward_webhook_enabled: false,
+                forward_email_enabled: Some(true),
+                forward_webhook_enabled: Some(false),
                 forward_keep_copy: None,
                 forward_email_override: Some("override@gmail.com".to_string()),
                 clear_email_override: false,
@@ -1340,8 +1363,8 @@ fn settings_blank_string_does_not_wipe_saved_email() {
             "111111",
             "slot1",
             ForwardingPatch {
-                forward_email_enabled: true,
-                forward_webhook_enabled: false,
+                forward_email_enabled: Some(true),
+                forward_webhook_enabled: Some(false),
                 forward_keep_copy: None,
                 forward_email_override: Some("".to_string()),
                 clear_email_override: false,
@@ -1362,8 +1385,8 @@ fn settings_blank_string_does_not_wipe_saved_email() {
             "111111",
             "slot1",
             ForwardingPatch {
-                forward_email_enabled: false,
-                forward_webhook_enabled: false,
+                forward_email_enabled: Some(false),
+                forward_webhook_enabled: Some(false),
                 forward_keep_copy: None,
                 forward_email_override: None,
                 clear_email_override: true,
@@ -1622,6 +1645,7 @@ async fn end_to_end_no_store_forward_spill_dedupe_and_quota_race() {
             now,
         )
         .unwrap();
+    verify_email_for_test(&store, "111111", "alice@gmail.com", now);
     for slot in ["perm1", "perm2"] {
         store
             .create_permanent_address("111111", "Alice", Some(slot), "short", now)
@@ -1631,8 +1655,8 @@ async fn end_to_end_no_store_forward_spill_dedupe_and_quota_race() {
                 "111111",
                 slot,
                 ForwardingPatch {
-                    forward_email_enabled: true,
-                    forward_webhook_enabled: false,
+                    forward_email_enabled: Some(true),
+                    forward_webhook_enabled: Some(false),
                     forward_keep_copy: Some(false),
                     forward_email_override: None,
                     clear_email_override: false,
@@ -1817,6 +1841,7 @@ async fn forward_keep_copy_vs_delete_option_and_default_sender() {
         )
         .unwrap();
     assert_eq!(settings.relay_from, "forward@example.org");
+    verify_email_for_test(&store, "111111", "alice@gmail.com", now);
 
     // 1. Permanent address configured with forward_keep_copy = true (keep copy with 7d/24h TTL + forward!)
     let perm_keep = store
@@ -1831,8 +1856,8 @@ async fn forward_keep_copy_vs_delete_option_and_default_sender() {
             "111111",
             "permkeep",
             ForwardingPatch {
-                forward_email_enabled: true,
-                forward_webhook_enabled: false,
+                forward_email_enabled: Some(true),
+                forward_webhook_enabled: Some(false),
                 forward_keep_copy: Some(true),
                 forward_email_override: None,
                 clear_email_override: false,
@@ -1858,8 +1883,8 @@ async fn forward_keep_copy_vs_delete_option_and_default_sender() {
             "111111",
             "tempdel",
             ForwardingPatch {
-                forward_email_enabled: true,
-                forward_webhook_enabled: false,
+                forward_email_enabled: Some(true),
+                forward_webhook_enabled: Some(false),
                 forward_keep_copy: Some(false),
                 forward_email_override: None,
                 clear_email_override: false,
@@ -2297,6 +2322,7 @@ async fn relay_quota_guard_refunds_when_deliver_future_cancelled_mid_send() {
     let store = Store::open(cfg.clone()).unwrap();
     let forwarder = Forwarder::new(cfg.clone());
     let now = 20_000 * 86_400 + 3600;
+    verify_email_for_test(&store, "111111", "alice@gmail.com", now);
     let raw = b"From: sender@example.com\r\nSubject: Slow\r\n\r\nhello";
 
     // Cancel deliver() mid-send while QuotaGuard is armed
@@ -3129,13 +3155,14 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
     assert!(locked.locked);
     assert!(locked.owned_by_me);
 
+    verify_email_for_test(&store, anon, "override@gmail.com", now);
     let updated = store
         .update_address_forwarding(
             anon,
             "pwfwd",
             ForwardingPatch {
-                forward_email_enabled: true,
-                forward_webhook_enabled: false,
+                forward_email_enabled: Some(true),
+                forward_webhook_enabled: Some(false),
                 forward_keep_copy: Some(false),
                 forward_email_override: Some("override@gmail.com".to_string()),
                 clear_email_override: false,
@@ -3196,6 +3223,7 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
     }
 
     // Second password-locked address falls back to anonymous_user_id defaults.
+    verify_email_for_test(&store, anon, "default@gmail.com", now);
     store
         .lock_address(anon, "Anonymous", "pwdef", Some("pass1234"), now)
         .unwrap();
@@ -3204,8 +3232,8 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
             anon,
             "pwdef",
             ForwardingPatch {
-                forward_email_enabled: true,
-                forward_webhook_enabled: false,
+                forward_email_enabled: Some(true),
+                forward_webhook_enabled: Some(false),
                 forward_keep_copy: Some(true),
                 forward_email_override: None,
                 clear_email_override: false,
@@ -3444,6 +3472,967 @@ fn auth_mode_none_non_loopback_bind_guard() {
     assert!(cfg.validate().is_ok());
 }
 
+fn extract_verify_token(raw_email: &str) -> String {
+    let parsed = mail_parser::MessageParser::default()
+        .parse(raw_email.as_bytes())
+        .expect("verification email must parse as MIME");
+    let text = parsed
+        .body_text(0)
+        .expect("verification email must have text body");
+    let marker = "/forward/verify?token=";
+    let start = text
+        .find(marker)
+        .expect("verification email must contain /forward/verify?token=")
+        + marker.len();
+    text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect()
+}
+
+async fn wait_for_relay_count(received: &Arc<std::sync::Mutex<Vec<String>>>, expected: usize) {
+    for _ in 0..60 {
+        if received.lock().unwrap().len() >= expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "timed out waiting for {expected} relay emails; got {}",
+        received.lock().unwrap().len()
+    );
+}
+
+#[tokio::test]
+async fn email_forwarding_opt_in_confirmation_per_account_isolation_and_anti_enumeration() {
+    let dir = TempDir::new().unwrap();
+    let relay_accept = Arc::new(AtomicBool::new(true));
+    let relay_received: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let relay_addr = spawn_mock_smtp_relay(relay_accept, relay_received.clone()).await;
+
+    let mut cfg = (*test_config(&dir)).clone();
+    cfg.smtp_relay = Some(SmtpRelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: relay_addr.port(),
+        username: String::new(),
+        password: String::new(),
+        from: "forward@fwd.example.org".to_string(),
+        tls_mode: "none".to_string(),
+    });
+    cfg.validate().unwrap();
+    let cfg = Arc::new(cfg);
+
+    let store = Store::open(cfg.clone()).unwrap();
+    let forwarder = Forwarder::new(cfg.clone());
+    let tls = Arc::new(RwLock::new(None));
+    let (events_tx, _) = broadcast::channel::<MailEvent>(32);
+
+    let app = http::router(AppState::new(
+        cfg.clone(),
+        store.clone(),
+        forwarder.clone(),
+        events_tx.clone(),
+        Arc::new(AtomicBool::new(true)),
+    ));
+
+    // 1. Account A saves bob@gmail.com -> unverified, automatically sends confirmation email.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings")
+                .header("x-auth-user", "user-a")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"default_forward_email":"bob@gmail.com"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let settings_a: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(settings_a["default_forward_email"], "bob@gmail.com");
+    assert_eq!(settings_a["default_forward_email_verified"], false);
+
+    wait_for_relay_count(&relay_received, 1).await;
+    let token_a = {
+        let mails = relay_received.lock().unwrap();
+        assert!(mails[0].contains("Auto-Submitted: auto-generated"));
+        let parsed = mail_parser::MessageParser::default()
+            .parse(mails[0].as_bytes())
+            .unwrap();
+        let text = parsed.body_text(0).unwrap();
+        let html = parsed.body_html(0).unwrap();
+        assert!(text.contains("&action=refuse"));
+        assert!(html.contains("&amp;action=refuse"));
+        extract_verify_token(&mails[0])
+    };
+    assert_eq!(token_a.len(), crate::store::VERIFY_TOKEN_STR_LEN);
+
+    // Saving an unrelated webhook with the unchanged email must NOT send another confirmation email.
+    let wh = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+    let resp_wh = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings")
+                .header("x-auth-user", "user-a")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"default_forward_email":"bob@gmail.com","default_forward_webhook":"{wh}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_wh.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(relay_received.lock().unwrap().len(), 1);
+
+    // 2. Before confirmation: cannot enable email forwarding, cannot send test email!
+    store
+        .create_permanent_address("user-a", "Alice", Some("perma"), "short", Store::now_secs())
+        .unwrap();
+    let enable_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/addresses/perma/forwarding")
+                .header("x-auth-user", "user-a")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"forward_email_enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_before.status(), StatusCode::BAD_REQUEST);
+
+    let test_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings/test")
+                .header("x-auth-user", "user-a")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"target":"email"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_before.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Public GET /forward/verify?token=... works unauthenticated and does NOT confirm on GET.
+    let get_verify = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/forward/verify?token={token_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_verify.status(), StatusCode::OK);
+    assert_eq!(
+        get_verify.headers().get("referrer-policy").unwrap(),
+        "no-referrer"
+    );
+    let get_html = String::from_utf8(
+        axum::body::to_bytes(get_verify.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(get_html.contains("bob@gmail.com"));
+    assert!(get_html.contains("Permanently refuse"));
+    assert!(
+        !store
+            .is_email_verified_for_user("user-a", "bob@gmail.com")
+            .unwrap(),
+        "GET must not mutate verification state"
+    );
+
+    // 4. Public POST /forward/verify with decision=confirm confirms for Account A only!
+    let post_confirm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/forward/verify")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token_a}&decision=confirm")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_confirm.status(), StatusCode::OK);
+    assert!(
+        store
+            .is_email_verified_for_user("user-a", "bob@gmail.com")
+            .unwrap()
+    );
+
+    // Reusing the token fails cleanly.
+    let reuse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/forward/verify")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token_a}&decision=confirm")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reuse.status(), StatusCode::BAD_REQUEST);
+
+    // Account A can now enable email forwarding and send a test email.
+    let enable_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/addresses/perma/forwarding")
+                .header("x-auth-user", "user-a")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"forward_email_enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_after.status(), StatusCode::OK);
+
+    let test_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings/test")
+                .header("x-auth-user", "user-a")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"target":"email"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_after.status(), StatusCode::OK);
+    assert_eq!(relay_received.lock().unwrap().len(), 2);
+
+    // 5. Account B configures the SAME bob@gmail.com:
+    //    - Must see verified=false (no awareness of Account A's confirmation)
+    //    - Must trigger a NEW confirmation email for Account B
+    //    - Cannot enable forwarding until confirmed for Account B
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings")
+                .header("x-auth-user", "user-b")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"default_forward_email":"bob@gmail.com"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    let settings_b: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_b.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings_b["default_forward_email_verified"], false);
+    assert!(
+        !store
+            .is_email_verified_for_user("user-b", "bob@gmail.com")
+            .unwrap()
+    );
+
+    wait_for_relay_count(&relay_received, 3).await;
+    let token_b = extract_verify_token(&relay_received.lock().unwrap()[2]);
+    assert_ne!(token_b, token_a);
+
+    store
+        .create_permanent_address("user-b", "Bob", Some("permb"), "short", Store::now_secs())
+        .unwrap();
+    let enable_b_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/addresses/permb/forwarding")
+                .header("x-auth-user", "user-b")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"forward_email_enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_b_before.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Per-address override to an unverified email auto-pauses forwarding & sends confirmation!
+    let ov_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/addresses/perma/forwarding")
+                .header("x-auth-user", "user-a")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"forward_email_enabled":true,"forward_email_override":"carol@gmail.com"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ov_resp.status(), StatusCode::OK);
+    let ov_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(ov_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ov_json["effective_forward_email"], "carol@gmail.com");
+    assert_eq!(ov_json["effective_forward_email_verified"], false);
+    assert_eq!(ov_json["forward_email_enabled"], false);
+    wait_for_relay_count(&relay_received, 4).await;
+
+    // Inbound mail to perma stores safely in inbox (does NOT forward or drop as no_store).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = smtp::serve(listener, cfg, store.clone(), tls, events_tx, forwarder).await;
+    });
+    let reply = send_smtp_message(
+        smtp_addr,
+        "sender@example.com",
+        &["perma@example.org"],
+        "From: S <sender@example.com>\r\nSubject: Stored safely\r\n\r\nHello",
+    )
+    .await;
+    assert!(reply.starts_with("250 "));
+    assert_eq!(relay_received.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn email_forwarding_permanent_refusal_revokes_existing_and_suppresses_silently() {
+    let dir = TempDir::new().unwrap();
+    let relay_accept = Arc::new(AtomicBool::new(true));
+    let relay_received: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let relay_addr = spawn_mock_smtp_relay(relay_accept, relay_received.clone()).await;
+
+    let mut cfg = (*test_config(&dir)).clone();
+    cfg.smtp_relay = Some(SmtpRelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: relay_addr.port(),
+        username: String::new(),
+        password: String::new(),
+        from: "forward@fwd.example.org".to_string(),
+        tls_mode: "none".to_string(),
+    });
+    cfg.validate().unwrap();
+    let cfg = Arc::new(cfg);
+
+    let store = Store::open(cfg.clone()).unwrap();
+    let forwarder = Forwarder::new(cfg.clone());
+    let (events_tx, _) = broadcast::channel::<MailEvent>(32);
+    let app = http::router(AppState::new(
+        cfg.clone(),
+        store.clone(),
+        forwarder,
+        events_tx,
+        Arc::new(AtomicBool::new(true)),
+    ));
+
+    let now = Store::now_secs();
+    // Account A confirms victim@gmail.com and enables forwarding on permA.
+    store
+        .update_user_settings(
+            "user-a",
+            Some("victim@gmail.com".to_string()),
+            false,
+            None,
+            false,
+            now,
+        )
+        .unwrap();
+    verify_email_for_test(&store, "user-a", "victim@gmail.com", now);
+    store
+        .create_permanent_address("user-a", "Alice", Some("perma"), "short", now)
+        .unwrap();
+    store
+        .update_address_forwarding(
+            "user-a",
+            "perma",
+            ForwardingPatch {
+                forward_email_enabled: Some(true),
+                forward_webhook_enabled: Some(false),
+                forward_keep_copy: Some(false),
+                forward_email_override: None,
+                clear_email_override: false,
+                forward_webhook_override: None,
+                clear_webhook_override: false,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+
+    // Account B tries to add victim@gmail.com -> confirmation email sent.
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings")
+                .header("x-auth-user", "user-b")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"default_forward_email":"victim@gmail.com"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    wait_for_relay_count(&relay_received, 1).await;
+    let token_b = extract_verify_token(&relay_received.lock().unwrap()[0]);
+
+    // Victim opens refuse link and submits decision=refuse!
+    let get_refuse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/forward/verify?token={token_b}&action=refuse"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_refuse.status(), StatusCode::OK);
+
+    let post_refuse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/forward/verify")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token_b}&decision=refuse")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_refuse.status(), StatusCode::OK);
+
+    // Account A's confirmation is revoked and delivery plan immediately stops forwarding & no_store!
+    assert!(
+        !store
+            .is_email_verified_for_user("user-a", "victim@gmail.com")
+            .unwrap()
+    );
+    let (view_a, _) = store
+        .get_inbox("user-a", "perma", Store::now_secs())
+        .unwrap();
+    assert!(!view_a.forward_email_enabled);
+    assert!(!view_a.effective_forward_email_verified);
+    match store
+        .resolve_delivery_plan("perma", Store::now_secs())
+        .unwrap()
+    {
+        DeliveryPlan::Deliver {
+            forward_email_enabled,
+            no_store,
+            ..
+        } => {
+            assert!(!forward_email_enabled);
+            assert!(!no_store, "revoked forwarding must never drop mail");
+        }
+        DeliveryPlan::Blackhole => panic!("unexpected blackhole"),
+    }
+
+    // Account C tries VICTIM@GMAIL.COM (case bypass attempt) -> identical pending response, ZERO emails sent!
+    let resp_c = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings")
+                .header("x-auth-user", "user-c")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"default_forward_email":"VICTIM@GMAIL.COM"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_c.status(), StatusCode::OK);
+    let settings_c: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_c.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings_c["default_forward_email_verified"], false);
+    assert_eq!(settings_c["daily_relay_used"], 0);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        relay_received.lock().unwrap().len(),
+        1,
+        "permanently refused email must NEVER receive another email"
+    );
+
+    // Immediate resend by Account C hits the same 60s cooldown (429) as a non-refused email!
+    let resend_c = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings/verify-email")
+                .header("x-auth-user", "user-c")
+                .header("origin", "https://inbox.example.org")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resend_c.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(relay_received.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn verify_token_expiry_sweep_daily_cap_and_clear_readd() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = (*test_config(&dir)).clone();
+    cfg.verify_token_ttl_secs = 3600;
+    cfg.max_verify_emails_per_user_per_day = 2;
+    let store = Store::open(Arc::new(cfg)).unwrap();
+    let t0 = 1_700_000_000;
+
+    // Issue token -> valid before expiry, invalid after expiry.
+    let token1 = match store
+        .prepare_email_verification("user-1", "a@gmail.com", t0)
+        .unwrap()
+    {
+        VerifyPrep::SendToken { token, .. } => token,
+        other => panic!("expected SendToken, got {other:?}"),
+    };
+    assert!(
+        store
+            .lookup_verification_token(&token1, t0 + 3599)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .lookup_verification_token(&token1, t0 + 3600)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .confirm_verification_token(&token1, t0 + 3600)
+            .unwrap(),
+        VerifyDecisionOutcome::InvalidOrExpired
+    );
+
+    // Second email within same day succeeds; third hits daily verify cap!
+    let token2 = match store
+        .prepare_email_verification("user-1", "b@gmail.com", t0 + 10)
+        .unwrap()
+    {
+        VerifyPrep::SendToken { token, .. } => token,
+        other => panic!("expected SendToken, got {other:?}"),
+    };
+    assert!(matches!(
+        store.prepare_email_verification("user-1", "c@gmail.com", t0 + 20),
+        Err(StoreError::VerifyLimitReached)
+    ));
+
+    // Confirm b@gmail.com, then sweep past token1's expiry -> b@gmail.com stays verified!
+    assert!(matches!(
+        store.confirm_verification_token(&token2, t0 + 30).unwrap(),
+        VerifyDecisionOutcome::Confirmed { .. }
+    ));
+    store.sweep(t0 + 4000, 0, false).unwrap();
+    assert!(
+        store
+            .is_email_verified_for_user("user-1", "b@gmail.com")
+            .unwrap()
+    );
+
+    // Clearing default email and re-adding b@gmail.com keeps it verified for user-1.
+    store
+        .update_user_settings(
+            "user-1",
+            Some("b@gmail.com".to_string()),
+            false,
+            None,
+            false,
+            t0 + 4001,
+        )
+        .unwrap();
+    let cleared = store
+        .update_user_settings("user-1", None, true, None, false, t0 + 4002)
+        .unwrap();
+    assert!(cleared.default_forward_email.is_none());
+    let (readded, need_verify) = store
+        .update_user_settings_tracking(
+            "user-1",
+            Some("b@gmail.com".to_string()),
+            false,
+            None,
+            false,
+            t0 + 4003,
+        )
+        .unwrap();
+    assert!(readded.default_forward_email_verified);
+    assert!(need_verify.is_none());
+}
+
+#[tokio::test]
+async fn forwarding_feature_toggles_hide_api_and_disable_delivery() {
+    let wh = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+    let now = Store::now_secs();
+
+    // --- Case 1: Both email & Discord forwarding disabled ---
+    {
+        let dir = TempDir::new().unwrap();
+        // Pre-populate DB with enabled forwarding while features were on, then reopen with both disabled!
+        {
+            let store_on = Store::open(test_config(&dir)).unwrap();
+            store_on
+                .update_user_settings(
+                    "u1",
+                    Some("a@gmail.com".to_string()),
+                    false,
+                    Some(wh.to_string()),
+                    false,
+                    now,
+                )
+                .unwrap();
+            verify_email_for_test(&store_on, "u1", "a@gmail.com", now);
+            store_on
+                .create_permanent_address("u1", "Alice", Some("box1"), "short", now)
+                .unwrap();
+            store_on
+                .update_address_forwarding(
+                    "u1",
+                    "box1",
+                    ForwardingPatch {
+                        forward_email_enabled: Some(true),
+                        forward_webhook_enabled: Some(true),
+                        forward_keep_copy: Some(false),
+                        forward_email_override: None,
+                        clear_email_override: false,
+                        forward_webhook_override: None,
+                        clear_webhook_override: false,
+                    },
+                    None,
+                    now,
+                )
+                .unwrap();
+        }
+
+        let mut cfg = (*test_config(&dir)).clone();
+        cfg.enable_email_forwarding = false;
+        cfg.enable_discord_forwarding = false;
+        cfg.validate().unwrap();
+        let cfg = Arc::new(cfg);
+        let store = Store::open(cfg.clone()).unwrap();
+        let forwarder = Forwarder::new(cfg.clone());
+        let (events_tx, _) = broadcast::channel::<MailEvent>(16);
+        let app = http::router(AppState::new(
+            cfg,
+            store.clone(),
+            forwarder,
+            events_tx,
+            Arc::new(AtomicBool::new(true)),
+        ));
+
+        // /api/me reports both disabled
+        let me_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .header("x-auth-user", "u1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(me_resp.status(), StatusCode::OK);
+        let me_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(me_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(me_json["email_forwarding_enabled"], false);
+        assert_eq!(me_json["discord_forwarding_enabled"], false);
+        assert_eq!(me_json["smtp_relay_configured"], false);
+
+        // All forwarding endpoints return 404
+        for (method, uri, body) in [
+            ("GET", "/api/settings", ""),
+            (
+                "PUT",
+                "/api/settings",
+                r#"{"default_forward_email":"a@gmail.com"}"#,
+            ),
+            ("POST", "/api/settings/test", r#"{"target":"email"}"#),
+            ("POST", "/api/settings/verify-email", "{}"),
+            (
+                "PUT",
+                "/api/addresses/box1/forwarding",
+                r#"{"forward_email_enabled":true}"#,
+            ),
+            ("GET", "/forward/verify?token=abc", ""),
+            ("POST", "/forward/verify", "token=abc&decision=confirm"),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-auth-user", "u1")
+                .header("origin", "https://inbox.example.org");
+            if !body.is_empty() {
+                req = req.header("content-type", "application/json");
+            }
+            let r = app
+                .clone()
+                .oneshot(req.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {uri} must 404");
+        }
+
+        // Inbox still works, with all forwarding fields masked off
+        let inbox_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/addresses/box1")
+                    .header("x-auth-user", "u1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inbox_resp.status(), StatusCode::OK);
+        let inbox_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(inbox_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inbox_json["address"]["forward_email_enabled"], false);
+        assert_eq!(inbox_json["address"]["forward_webhook_enabled"], false);
+        assert!(inbox_json["address"]["effective_forward_email"].is_null());
+
+        // Delivery plan must NOT forward and must NOT drop mail (no_store = false)
+        match store.resolve_delivery_plan("box1", now + 1).unwrap() {
+            DeliveryPlan::Deliver {
+                no_store,
+                forward_email_enabled,
+                forward_webhook_enabled,
+                ..
+            } => {
+                assert!(!no_store);
+                assert!(!forward_email_enabled);
+                assert!(!forward_webhook_enabled);
+            }
+            DeliveryPlan::Blackhole => panic!("unexpected blackhole"),
+        }
+    }
+
+    // --- Case 2: Only Discord enabled (email disabled) ---
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = (*test_config(&dir)).clone();
+        cfg.enable_email_forwarding = false;
+        cfg.enable_discord_forwarding = true;
+        let cfg = Arc::new(cfg);
+        let store = Store::open(cfg.clone()).unwrap();
+        store
+            .create_permanent_address("u1", "Alice", Some("boxd"), "short", now)
+            .unwrap();
+        let app = http::router(AppState::new(
+            cfg.clone(),
+            store,
+            Forwarder::new(cfg),
+            broadcast::channel::<MailEvent>(16).0,
+            Arc::new(AtomicBool::new(true)),
+        ));
+
+        // Discord settings & toggle work with zero email confirmation
+        let put_wh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header("x-auth-user", "u1")
+                    .header("origin", "https://inbox.example.org")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"default_forward_webhook":"{wh}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_wh.status(), StatusCode::OK);
+
+        let en_wh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/addresses/boxd/forwarding")
+                    .header("x-auth-user", "u1")
+                    .header("origin", "https://inbox.example.org")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"forward_webhook_enabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(en_wh.status(), StatusCode::OK);
+
+        // Email operations return 404
+        for (method, uri, body) in [
+            (
+                "PUT",
+                "/api/settings",
+                r#"{"default_forward_email":"a@gmail.com"}"#,
+            ),
+            ("POST", "/api/settings/test", r#"{"target":"email"}"#),
+            ("POST", "/api/settings/verify-email", "{}"),
+            (
+                "PUT",
+                "/api/addresses/boxd/forwarding",
+                r#"{"forward_email_enabled":false}"#,
+            ),
+            ("GET", "/forward/verify?token=abc", ""),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("x-auth-user", "u1")
+                        .header("origin", "https://inbox.example.org")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {uri} must 404");
+        }
+    }
+
+    // --- Case 3: Only Email enabled (Discord disabled) ---
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = (*test_config(&dir)).clone();
+        cfg.enable_email_forwarding = true;
+        cfg.enable_discord_forwarding = false;
+        let cfg = Arc::new(cfg);
+        let store = Store::open(cfg.clone()).unwrap();
+        store
+            .create_permanent_address("u1", "Alice", Some("boxe"), "short", now)
+            .unwrap();
+        let app = http::router(AppState::new(
+            cfg.clone(),
+            store,
+            Forwarder::new(cfg),
+            broadcast::channel::<MailEvent>(16).0,
+            Arc::new(AtomicBool::new(true)),
+        ));
+
+        // Discord operations return 404
+        for (method, uri, body) in [
+            (
+                "PUT",
+                "/api/settings",
+                format!(r#"{{"default_forward_webhook":"{wh}"}}"#),
+            ),
+            (
+                "POST",
+                "/api/settings/test",
+                r#"{"target":"webhook"}"#.to_string(),
+            ),
+            (
+                "PUT",
+                "/api/addresses/boxe/forwarding",
+                r#"{"forward_webhook_enabled":false}"#.to_string(),
+            ),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("x-auth-user", "u1")
+                        .header("origin", "https://inbox.example.org")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {uri} must 404");
+        }
+
+        // Email settings still respond 200
+        let get_s = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings")
+                    .header("x-auth-user", "u1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_s.status(), StatusCode::OK);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Configuration file loading
 // ---------------------------------------------------------------------------
@@ -3620,6 +4609,18 @@ fn env_cases(config_path: &str) -> Vec<EnvCase> {
         }),
         ("MAX_PASSWORD_CONCURRENCY", "2".to_string(), &[], |c| {
             c.max_password_concurrency == 2
+        }),
+        ("ENABLE_EMAIL_FORWARDING", "0".to_string(), &[], |c| {
+            !c.enable_email_forwarding
+        }),
+        ("ENABLE_DISCORD_FORWARDING", "0".to_string(), &[], |c| {
+            !c.enable_discord_forwarding
+        }),
+        ("VERIFY_TOKEN_TTL_SECS", "7200".to_string(), &[], |c| {
+            c.verify_token_ttl_secs == 7200
+        }),
+        ("MAX_VERIFY_EMAILS_PER_DAY", "7".to_string(), &[], |c| {
+            c.max_verify_emails_per_user_per_day == 7
         }),
         ("MAX_FORWARD_BYTES", "1048576".to_string(), &[], |c| {
             c.max_forward_bytes == 1024 * 1024
@@ -3996,7 +4997,11 @@ max_msgs_per_ip_per_min = 25
 max_sse_per_user = 7
 max_password_concurrency = 3
 
-[limits.forwarding]
+[forwarding]
+email_enabled = true
+discord_enabled = false
+verify_token_ttl = "6h"
+max_verify_emails_per_day = 6
 max_forward_bytes = "4MiB"
 max_forward_inflight_bytes = "32MiB"
 max_relay_emails_per_day = 90
@@ -4058,6 +5063,10 @@ from = "fwd@full.test"
     assert_eq!(config.max_msgs_per_ip_per_min, 25);
     assert_eq!(config.max_sse_per_user, 7);
     assert_eq!(config.max_password_concurrency, 3);
+    assert!(config.enable_email_forwarding);
+    assert!(!config.enable_discord_forwarding);
+    assert_eq!(config.verify_token_ttl_secs, 6 * 3600);
+    assert_eq!(config.max_verify_emails_per_user_per_day, 6);
     assert_eq!(config.max_forward_bytes, 4 * 1024 * 1024);
     assert_eq!(config.max_forward_inflight_bytes, 32 * 1024 * 1024);
     assert_eq!(config.max_relay_emails_per_user_per_day, 90);
@@ -4159,4 +5168,36 @@ fn config_file_pointing_at_a_directory_is_rejected() {
     let error = load_with(&[("CONFIG_FILE", path.as_str())]).expect_err("must be rejected");
     assert!(matches!(error, ConfigError::NotAFile { .. }));
     assert!(error.to_string().contains("not a regular file"));
+}
+
+#[test]
+fn disabling_email_forwarding_drops_the_relay() {
+    let config =
+        load_body("[relay]\nhost = \"relay.test\"\n\n[forwarding]\nemail_enabled = false\n")
+            .expect("loads");
+    assert!(!config.enable_email_forwarding);
+    assert!(
+        config.smtp_relay.is_none(),
+        "a relay block must not survive the toggle"
+    );
+    assert!(!config.is_relay_active());
+    assert!(
+        config.any_forwarding_enabled(),
+        "discord forwarding stays on"
+    );
+}
+
+#[test]
+fn invalid_forwarding_flag_is_rejected() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = write_config(&dir, "");
+    let error = load_with(&[
+        ("CONFIG_FILE", path.as_str()),
+        ("ENABLE_EMAIL_FORWARDING", "maybe"),
+    ])
+    .expect_err("must be rejected");
+    assert!(
+        error.to_string().contains("ENABLE_EMAIL_FORWARDING"),
+        "unexpected error: {error}"
+    );
 }

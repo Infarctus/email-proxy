@@ -90,7 +90,15 @@ max_msgs_per_ip_per_min = 30
 max_sse_per_user = 8
 max_password_concurrency = 4
 
-[limits.forwarding]
+[forwarding]
+# Feature toggles. Turning email forwarding off also discards [relay] below, so
+# mail is never relayed; turning discord off hides the webhook option.
+email_enabled = true
+discord_enabled = true
+# Expiry of the confirmation link sent when someone opts a destination in.
+verify_token_ttl = "24h"
+# Per-user daily cap on those confirmation emails.
+max_verify_emails_per_day = 10
 max_forward_bytes = "5MiB"
 max_forward_inflight_bytes = "64MiB"
 max_relay_emails_per_day = 100

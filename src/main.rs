@@ -169,6 +169,8 @@ async fn main() {
         domain = %config.mail_domain,
         hostname = %config.smtp_hostname,
         starttls = tls.read().unwrap().is_some(),
+        email_forwarding = config.enable_email_forwarding,
+        discord_forwarding = config.enable_discord_forwarding,
         relay = forwarder.is_relay_configured(),
         "SMTP server listening"
     );
