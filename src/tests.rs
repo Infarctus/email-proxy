@@ -11,7 +11,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
-use crate::config::{AuthConfig, AuthMode, Config, SmtpRelayConfig};
+use crate::config::{AuthConfig, AuthMode, Config, ENV_KEYS, SmtpRelayConfig};
+use crate::config_file::{self, ConfigError};
 use crate::forward::{self, Forwarder};
 use crate::http::{self, AppState, MailEvent, MailEventKind};
 use crate::mime::{self, AttachmentData, ForwardParts};
@@ -39,6 +40,8 @@ fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Config> {
         public_origin: "https://inbox.example.org".to_string(),
         internal_auth_token: None,
         auth,
+        log_level: "info".to_string(),
+        config_file: None,
         unread_ttl_secs: 24 * 3600,
         read_ttl_secs: 4 * 3600,
         permanent_unread_ttl_secs: 7 * 24 * 3600,
@@ -3439,4 +3442,721 @@ fn auth_mode_none_non_loopback_bind_guard() {
     assert!(cfg.validate().is_ok());
     cfg.max_password_concurrency = 16;
     assert!(cfg.validate().is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Configuration file loading
+// ---------------------------------------------------------------------------
+
+type ConfigCheck = fn(&Config) -> bool;
+
+/// Name, value, companion variables, and the assertion that proves the value
+/// reached the right field.
+type EnvCase = (
+    &'static str,
+    String,
+    &'static [(&'static str, &'static str)],
+    ConfigCheck,
+);
+
+fn load_with(pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
+    let map: std::collections::HashMap<&str, String> = pairs
+        .iter()
+        .map(|(key, value)| (*key, value.to_string()))
+        .collect();
+    Config::load_from(|key| map.get(key).cloned())
+}
+
+fn write_config(dir: &TempDir, body: &str) -> String {
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, body).expect("write config file");
+    path.to_string_lossy().into_owned()
+}
+
+/// Load one config file body, isolated from the host's default paths.
+fn load_body(body: &str) -> Result<Config, ConfigError> {
+    let dir = TempDir::new().expect("temp dir");
+    let path = write_config(&dir, body);
+    load_with(&[("CONFIG_FILE", path.as_str())])
+}
+
+/// One environment variable and the config field it must reach.
+///
+/// `extra` carries companion variables a value only makes sense with (a relay
+/// port needs a relay host).
+fn env_cases(config_path: &str) -> Vec<EnvCase> {
+    vec![
+        ("MAIL_DOMAIN", "mail.test".to_string(), &[], |c| {
+            c.mail_domain == "mail.test"
+        }),
+        ("SMTP_HOSTNAME", "smtp.test".to_string(), &[], |c| {
+            c.smtp_hostname == "smtp.test"
+        }),
+        ("SMTP_BIND", "0.0.0.0:2525".to_string(), &[], |c| {
+            c.smtp_bind == "0.0.0.0:2525"
+        }),
+        ("HTTP_BIND", "127.0.0.1:19025".to_string(), &[], |c| {
+            c.http_bind == "127.0.0.1:19025"
+        }),
+        ("DATA_DIR", "/tmp/email-proxy-data".to_string(), &[], |c| {
+            c.data_dir == std::path::Path::new("/tmp/email-proxy-data")
+        }),
+        ("PUBLIC_ORIGIN", "https://mail.test".to_string(), &[], |c| {
+            c.public_origin == "https://mail.test"
+        }),
+        ("RUST_LOG", "debug".to_string(), &[], |c| {
+            c.log_level == "debug"
+        }),
+        ("TLS_CERT_PATH", "/tmp/cert.pem".to_string(), &[], |c| {
+            c.tls_cert_path.as_deref() == Some(std::path::Path::new("/tmp/cert.pem"))
+        }),
+        ("TLS_KEY_PATH", "/tmp/key.pem".to_string(), &[], |c| {
+            c.tls_key_path.as_deref() == Some(std::path::Path::new("/tmp/key.pem"))
+        }),
+        ("AUTH_MODE", "none".to_string(), &[], |c| {
+            c.auth.mode == AuthMode::None
+        }),
+        ("AUTH_USER_HEADER", "X-User-Id".to_string(), &[], |c| {
+            c.auth.user_header == "X-User-Id"
+        }),
+        ("AUTH_NAME_HEADER", "X-User-Name".to_string(), &[], |c| {
+            c.auth.name_header == "X-User-Name"
+        }),
+        (
+            "INTERNAL_AUTH_HEADER",
+            "X-Gateway-Secret".to_string(),
+            &[],
+            |c| c.auth.internal_header == "X-Gateway-Secret",
+        ),
+        ("AUTH_ANONYMOUS_USER_ID", "anon-1".to_string(), &[], |c| {
+            c.auth.anonymous_user_id == "anon-1"
+        }),
+        (
+            "AUTH_ANONYMOUS_USER_NAME",
+            "Anon One".to_string(),
+            &[],
+            |c| c.auth.anonymous_user_name == "Anon One",
+        ),
+        ("AUTH_NONE_ALLOW_NON_LOOPBACK", "1".to_string(), &[], |c| {
+            c.auth.allow_non_loopback
+        }),
+        (
+            "INTERNAL_AUTH_TOKEN",
+            "shared-secret".to_string(),
+            &[],
+            |c| c.internal_auth_token.as_deref() == Some("shared-secret"),
+        ),
+        ("UNREAD_TTL_SECS", "100000".to_string(), &[], |c| {
+            c.unread_ttl_secs == 100_000
+        }),
+        ("READ_TTL_SECS", "7200".to_string(), &[], |c| {
+            c.read_ttl_secs == 7200
+        }),
+        (
+            "PERMANENT_UNREAD_TTL_SECS",
+            "691200".to_string(),
+            &[],
+            |c| c.permanent_unread_ttl_secs == 691_200,
+        ),
+        ("PERMANENT_READ_TTL_SECS", "7200".to_string(), &[], |c| {
+            c.permanent_read_ttl_secs == 7200
+        }),
+        ("LOCK_DURATION_SECS", "3600".to_string(), &[], |c| {
+            c.lock_duration_secs == 3600
+        }),
+        ("MAX_LOCK_HORIZON_SECS", "1209600".to_string(), &[], |c| {
+            c.max_lock_horizon_secs == 1_209_600
+        }),
+        ("IDLE_UNLOCKED_TTL_SECS", "7200".to_string(), &[], |c| {
+            c.idle_unlocked_ttl_secs == 7200
+        }),
+        ("TOMBSTONE_TTL_SECS", "3600".to_string(), &[], |c| {
+            c.tombstone_ttl_secs == 3600
+        }),
+        ("MAX_MESSAGE_BYTES", "2097152".to_string(), &[], |c| {
+            c.max_message_bytes == 2 * 1024 * 1024
+        }),
+        ("MAX_RECIPIENTS", "5".to_string(), &[], |c| {
+            c.max_recipients == 5
+        }),
+        ("MAX_TOTAL_BYTES", "524288000".to_string(), &[], |c| {
+            c.max_total_bytes == 524_288_000
+        }),
+        ("MAX_UNCLAIMED_BYTES", "104857600".to_string(), &[], |c| {
+            c.max_unclaimed_bytes == 104_857_600
+        }),
+        ("MAX_UNCLAIMED_MESSAGES", "250".to_string(), &[], |c| {
+            c.max_unclaimed_messages == 250
+        }),
+        ("MAX_MESSAGES_PER_ADDRESS", "50".to_string(), &[], |c| {
+            c.max_messages_per_address == 50
+        }),
+        ("MAX_BYTES_PER_ADDRESS", "33554432".to_string(), &[], |c| {
+            c.max_bytes_per_address == 33_554_432
+        }),
+        ("MAX_LOCKS_PER_USER", "25".to_string(), &[], |c| {
+            c.max_locks_per_user == 25
+        }),
+        ("MAX_PERMANENT_PER_USER", "3".to_string(), &[], |c| {
+            c.max_permanent_per_user == 3
+        }),
+        ("MAX_CONNS_PER_IP", "7".to_string(), &[], |c| {
+            c.max_conns_per_ip == 7
+        }),
+        ("MAX_SMTP_CONNS_GLOBAL", "33".to_string(), &[], |c| {
+            c.max_smtp_conns_global == 33
+        }),
+        (
+            "MAX_SMTP_INFLIGHT_BYTES",
+            "33554432".to_string(),
+            &[],
+            |c| c.max_smtp_inflight_bytes == 33_554_432,
+        ),
+        ("MAX_MSGS_PER_IP_PER_MIN", "44".to_string(), &[], |c| {
+            c.max_msgs_per_ip_per_min == 44
+        }),
+        ("MAX_SSE_PER_USER", "6".to_string(), &[], |c| {
+            c.max_sse_per_user == 6
+        }),
+        ("MAX_PASSWORD_CONCURRENCY", "2".to_string(), &[], |c| {
+            c.max_password_concurrency == 2
+        }),
+        ("MAX_FORWARD_BYTES", "1048576".to_string(), &[], |c| {
+            c.max_forward_bytes == 1024 * 1024
+        }),
+        (
+            "MAX_FORWARD_INFLIGHT_BYTES",
+            "8388608".to_string(),
+            &[],
+            |c| c.max_forward_inflight_bytes == 8 * 1024 * 1024,
+        ),
+        ("MAX_RELAY_EMAILS_PER_DAY", "42".to_string(), &[], |c| {
+            c.max_relay_emails_per_user_per_day == 42
+        }),
+        ("SMTP_RELAY_HOST", "relay.test".to_string(), &[], |c| {
+            c.smtp_relay
+                .as_ref()
+                .is_some_and(|relay| relay.host == "relay.test")
+        }),
+        (
+            "SMTP_RELAY_PORT",
+            "2525".to_string(),
+            &[("SMTP_RELAY_HOST", "relay.test")],
+            |c| {
+                c.smtp_relay
+                    .as_ref()
+                    .is_some_and(|relay| relay.port == 2525)
+            },
+        ),
+        (
+            "SMTP_RELAY_TLS",
+            "smtps".to_string(),
+            &[("SMTP_RELAY_HOST", "relay.test")],
+            |c| {
+                c.smtp_relay
+                    .as_ref()
+                    .is_some_and(|relay| relay.tls_mode == "smtps")
+            },
+        ),
+        (
+            "SMTP_RELAY_USER",
+            "relay-user".to_string(),
+            &[("SMTP_RELAY_HOST", "relay.test")],
+            |c| {
+                c.smtp_relay
+                    .as_ref()
+                    .is_some_and(|relay| relay.username == "relay-user")
+            },
+        ),
+        (
+            "SMTP_RELAY_PASS",
+            "relay-pass".to_string(),
+            &[("SMTP_RELAY_HOST", "relay.test")],
+            |c| {
+                c.smtp_relay
+                    .as_ref()
+                    .is_some_and(|relay| relay.password == "relay-pass")
+            },
+        ),
+        (
+            "SMTP_RELAY_FROM",
+            "fwd@mail.test".to_string(),
+            &[("SMTP_RELAY_HOST", "relay.test")],
+            |c| {
+                c.smtp_relay
+                    .as_ref()
+                    .is_some_and(|relay| relay.from == "fwd@mail.test")
+            },
+        ),
+        ("CONFIG_FILE", config_path.to_string(), &[], |c| {
+            c.config_file.is_some()
+        }),
+    ]
+}
+
+/// Every environment variable documented in the README must still be read, and
+/// must still land on the field it used to fill.
+#[test]
+fn every_env_var_reaches_the_config() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = write_config(&dir, "");
+    let cases = env_cases(&path);
+
+    for (key, value, extra, check) in &cases {
+        let mut pairs: Vec<(&str, &str)> = vec![("CONFIG_FILE", path.as_str())];
+        pairs.push((key, value.as_str()));
+        for (extra_key, extra_value) in *extra {
+            pairs.push((extra_key, extra_value));
+        }
+        let config = load_with(&pairs).unwrap_or_else(|error| panic!("{key}: {error}"));
+        assert!(
+            check(&config),
+            "{key}={value} did not reach the configuration struct"
+        );
+    }
+
+    let mut covered: Vec<&str> = cases.iter().map(|(key, ..)| *key).collect();
+    covered.sort_unstable();
+    let mut expected: Vec<&str> = ENV_KEYS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        covered, expected,
+        "the env-var matrix and ENV_KEYS disagree: a variable was added or dropped"
+    );
+}
+
+/// Guards the matrix against vacuous rows: every assertion must fail on a
+/// config built without its variable, otherwise a dropped variable would still
+/// look covered.
+#[test]
+fn env_case_matrix_has_no_vacuous_rows() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = write_config(&dir, "");
+    let base = load_with(&[("CONFIG_FILE", path.as_str())]).expect("defaults load");
+
+    for (key, value, _extra, check) in env_cases(&path) {
+        // CONFIG_FILE is the file path being exercised, not a value on top of
+        // the defaults.
+        if key == config_file::CONFIG_FILE_ENV {
+            continue;
+        }
+        assert!(
+            !check(&base),
+            "the assertion for {key}={value} also passes on defaults, so it cannot detect a dropped variable"
+        );
+    }
+}
+
+/// The loader must consult every key exactly once, whether or not a file
+/// supplies the value.
+#[test]
+fn loader_consults_every_env_key_once() {
+    let read: std::cell::RefCell<std::collections::BTreeMap<String, usize>> =
+        std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let _result = Config::load_from(|key| {
+        *read.borrow_mut().entry(key.to_string()).or_default() += 1;
+        None
+    });
+    let read = read.into_inner();
+
+    let mut seen: Vec<&str> = read.keys().map(String::as_str).collect();
+    seen.sort_unstable();
+    let mut expected: Vec<&str> = ENV_KEYS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(seen, expected, "loader and ENV_KEYS disagree");
+    assert!(
+        read.values().all(|count| *count == 1),
+        "a key was consulted more than once: {read:?}"
+    );
+}
+
+#[test]
+fn bundled_example_config_is_valid() {
+    let body = include_str!("../deploy/email-proxy.toml.example");
+    let config = load_body(body).expect("the shipped example must load");
+    assert_eq!(config.mail_domain, "example.org");
+    assert_eq!(config.smtp_hostname, "mx.example.org");
+    // The shipped template must keep the safe default: a copy that goes to
+    // production with a reverse proxy must not silently disable auth.
+    assert_eq!(config.auth.mode, AuthMode::Header);
+    assert!(!config.auth.allow_non_loopback);
+    assert_eq!(config.unread_ttl_secs, 24 * 3600);
+    assert_eq!(config.tombstone_ttl_secs, 90 * 24 * 3600);
+    assert_eq!(config.max_message_bytes, 15 * 1024 * 1024);
+    assert_eq!(config.max_password_concurrency, 4);
+    // The example must not ship a usable secret or start forwarding to a
+    // placeholder relay when copied.
+    assert!(config.internal_auth_token.is_none());
+    assert!(config.smtp_relay.is_none());
+}
+
+#[test]
+fn empty_config_file_matches_defaults() {
+    let from_file = load_body("").expect("empty file loads");
+    let defaults = load_body("").expect("empty file loads");
+    assert_eq!(from_file.mail_domain, "example.org");
+    assert_eq!(from_file.smtp_bind, "0.0.0.0:25");
+    assert_eq!(from_file.http_bind, "127.0.0.1:18025");
+    assert_eq!(from_file.data_dir, std::path::Path::new("./data"));
+    assert_eq!(from_file.public_origin, "https://inbox.example.org");
+    assert_eq!(from_file.log_level, "info");
+    assert_eq!(from_file.auth.mode, AuthMode::Header);
+    assert_eq!(from_file.max_recipients, 20);
+    assert!(from_file.smtp_relay.is_none());
+    assert_eq!(from_file.max_total_bytes, defaults.max_total_bytes);
+}
+
+#[test]
+fn config_file_durations_and_sizes() {
+    let config = load_body(
+        r#"
+[retention]
+unread = "36h"
+read = "2h"
+tombstone = 3600
+
+[limits]
+max_message_bytes = "2MiB"
+max_total_bytes = 1024
+max_recipients = 7
+"#,
+    )
+    .expect("loads");
+
+    assert_eq!(config.unread_ttl_secs, 36 * 3600);
+    assert_eq!(config.read_ttl_secs, 2 * 3600);
+    assert_eq!(config.tombstone_ttl_secs, 3600);
+    assert_eq!(config.max_message_bytes, 2 * 1024 * 1024);
+    assert_eq!(config.max_total_bytes, 1024);
+    assert_eq!(config.max_recipients, 7);
+}
+
+#[test]
+fn env_overrides_config_file() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = write_config(&dir, "[limits]\nmax_recipients = 10\n");
+
+    let file_only = load_with(&[("CONFIG_FILE", path.as_str())]).expect("loads");
+    assert_eq!(file_only.max_recipients, 10);
+
+    let overridden =
+        load_with(&[("CONFIG_FILE", path.as_str()), ("MAX_RECIPIENTS", "20")]).expect("loads");
+    assert_eq!(overridden.max_recipients, 20);
+}
+
+#[test]
+fn unknown_config_key_is_rejected() {
+    let error = load_body("[limits]\nmax_connections = 5\n").expect_err("must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("max_connections"),
+        "error should name the key: {message}"
+    );
+}
+
+#[test]
+fn invalid_duration_is_rejected() {
+    let error = load_body("[retention]\nunread = \"24x\"\n").expect_err("must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("invalid duration") && message.contains("retention.unread"),
+        "error should name the field: {message}"
+    );
+}
+
+#[test]
+fn missing_explicit_config_file_is_rejected() {
+    let error = load_with(&[("CONFIG_FILE", "/nonexistent/email-proxy.toml")])
+        .expect_err("must be rejected");
+    assert!(matches!(error, ConfigError::MissingFile { .. }));
+    assert!(error.to_string().contains("does not exist"));
+}
+
+#[test]
+fn config_file_values_still_validate() {
+    let error =
+        load_body("[retention]\nunread = \"24h\"\nread = \"48h\"\n").expect_err("must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("READ_TTL_SECS cannot exceed UNREAD_TTL_SECS"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn relay_section_derives_tls_and_sender() {
+    let config = load_body("[relay]\nhost = \"smtp.example.org\"\nport = 465\n").expect("loads");
+    let relay = config.smtp_relay.expect("relay enabled by host");
+    assert_eq!(relay.tls_mode, "smtps");
+    assert_eq!(relay.from, "forward@example.org");
+    assert_eq!(relay.username, "");
+}
+
+#[test]
+fn relay_block_without_host_disables_forwarding() {
+    let config = load_body("[relay]\nusername = \"someone@example.org\"\n").expect("loads");
+    assert!(config.smtp_relay.is_none());
+}
+
+#[test]
+fn blank_config_path_disables_discovery() {
+    // Blank means "no file", so this is deterministic even on a host that has
+    // /etc/email-proxy/config.toml.
+    let config = load_with(&[("CONFIG_FILE", "")]).expect("blank path is ignored");
+    assert_eq!(config.mail_domain, "example.org");
+    assert!(config.config_file.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_config_file_permissions_warn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "").expect("write");
+
+    let mut with_secret = config_file::FileConfig::default();
+    with_secret.security.internal_auth_token = Some("secret".to_string());
+    let without_secret = config_file::FileConfig::default();
+
+    let set_mode = |mode: u32| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+
+    set_mode(0o600);
+    assert!(config_file::secret_permissions_warning(&path, &with_secret).is_none());
+    // Group read is the documented systemd setup and must stay quiet.
+    set_mode(0o640);
+    assert!(config_file::secret_permissions_warning(&path, &with_secret).is_none());
+    // Group write and any world bit are reported.
+    set_mode(0o660);
+    assert!(config_file::secret_permissions_warning(&path, &with_secret).is_some());
+    set_mode(0o644);
+    assert!(config_file::secret_permissions_warning(&path, &with_secret).is_some());
+    // A file without a secret is never nagged about, whatever its mode.
+    assert!(config_file::secret_permissions_warning(&path, &without_secret).is_none());
+}
+
+/// Every key in the schema, so a renamed or mistyped serde field is caught.
+#[test]
+fn full_config_file_covers_every_key() {
+    let config = load_body(
+        r#"
+[server]
+mail_domain = "full.test"
+smtp_hostname = "smtp.full.test"
+smtp_bind = "0.0.0.0:2526"
+http_bind = "127.0.0.1:18027"
+data_dir = "/tmp/full-data"
+public_origin = "https://full.test"
+log = "warn"
+
+[tls]
+cert_path = "/tmp/full-cert.pem"
+key_path = "/tmp/full-key.pem"
+
+[auth]
+mode = "header"
+user_header = "X-Full-User"
+name_header = "X-Full-Name"
+internal_header = "X-Full-Auth"
+anonymous_user_id = "full-anon"
+anonymous_user_name = "Full Anon"
+allow_none_non_loopback = true
+
+[security]
+internal_auth_token = "full-secret"
+
+[retention]
+unread = "36h"
+read = "2h"
+permanent_unread = "10d"
+permanent_read = "2d"
+lock_duration = "3d"
+max_lock_horizon = "5d"
+idle_unlocked = "12h"
+tombstone = "30d"
+
+[limits]
+max_message_bytes = "10MiB"
+max_recipients = 33
+max_total_bytes = "2GiB"
+max_unclaimed_bytes = "128MiB"
+max_unclaimed_messages = 400
+max_messages_per_address = 80
+max_bytes_per_address = "32MiB"
+max_locks_per_user = 40
+max_permanent_per_user = 4
+max_conns_per_ip = 9
+max_smtp_conns_global = 55
+max_smtp_inflight_bytes = "128MiB"
+max_msgs_per_ip_per_min = 25
+max_sse_per_user = 7
+max_password_concurrency = 3
+
+[limits.forwarding]
+max_forward_bytes = "4MiB"
+max_forward_inflight_bytes = "32MiB"
+max_relay_emails_per_day = 90
+
+[relay]
+host = "relay.full.test"
+port = 465
+tls = "smtps"
+username = "relay-user"
+password = "relay-pass"
+from = "fwd@full.test"
+"#,
+    )
+    .expect("every key must load");
+
+    assert_eq!(config.mail_domain, "full.test");
+    assert_eq!(config.smtp_hostname, "smtp.full.test");
+    assert_eq!(config.smtp_bind, "0.0.0.0:2526");
+    assert_eq!(config.http_bind, "127.0.0.1:18027");
+    assert_eq!(config.public_origin, "https://full.test");
+    assert_eq!(config.data_dir, std::path::Path::new("/tmp/full-data"));
+    assert_eq!(config.log_level, "warn");
+    assert_eq!(
+        config.tls_cert_path.as_deref(),
+        Some(std::path::Path::new("/tmp/full-cert.pem"))
+    );
+    assert_eq!(
+        config.tls_key_path.as_deref(),
+        Some(std::path::Path::new("/tmp/full-key.pem"))
+    );
+    assert_eq!(config.auth.mode, AuthMode::Header);
+    assert_eq!(config.auth.user_header, "X-Full-User");
+    assert_eq!(config.auth.name_header, "X-Full-Name");
+    assert_eq!(config.auth.internal_header, "X-Full-Auth");
+    assert_eq!(config.auth.anonymous_user_name, "Full Anon");
+    assert_eq!(config.auth.anonymous_user_id, "full-anon");
+    assert!(config.auth.allow_non_loopback);
+    assert_eq!(config.internal_auth_token.as_deref(), Some("full-secret"));
+    assert_eq!(config.unread_ttl_secs, 36 * 3600);
+    assert_eq!(config.read_ttl_secs, 2 * 3600);
+    assert_eq!(config.permanent_unread_ttl_secs, 10 * 24 * 3600);
+    assert_eq!(config.permanent_read_ttl_secs, 2 * 24 * 3600);
+    assert_eq!(config.lock_duration_secs, 3 * 24 * 3600);
+    assert_eq!(config.max_lock_horizon_secs, 5 * 24 * 3600);
+    assert_eq!(config.idle_unlocked_ttl_secs, 12 * 3600);
+    assert_eq!(config.tombstone_ttl_secs, 30 * 24 * 3600);
+    assert_eq!(config.max_message_bytes, 10 * 1024 * 1024);
+    assert_eq!(config.max_recipients, 33);
+    assert_eq!(config.max_total_bytes, 2 * 1024 * 1024 * 1024);
+    assert_eq!(config.max_unclaimed_bytes, 128 * 1024 * 1024);
+    assert_eq!(config.max_unclaimed_messages, 400);
+    assert_eq!(config.max_messages_per_address, 80);
+    assert_eq!(config.max_bytes_per_address, 32 * 1024 * 1024);
+    assert_eq!(config.max_locks_per_user, 40);
+    assert_eq!(config.max_permanent_per_user, 4);
+    assert_eq!(config.max_conns_per_ip, 9);
+    assert_eq!(config.max_smtp_conns_global, 55);
+    assert_eq!(config.max_smtp_inflight_bytes, 128 * 1024 * 1024);
+    assert_eq!(config.max_msgs_per_ip_per_min, 25);
+    assert_eq!(config.max_sse_per_user, 7);
+    assert_eq!(config.max_password_concurrency, 3);
+    assert_eq!(config.max_forward_bytes, 4 * 1024 * 1024);
+    assert_eq!(config.max_forward_inflight_bytes, 32 * 1024 * 1024);
+    assert_eq!(config.max_relay_emails_per_user_per_day, 90);
+    let relay = config.smtp_relay.expect("relay configured");
+    assert_eq!(relay.host, "relay.full.test");
+    assert_eq!(relay.port, 465);
+    assert_eq!(relay.tls_mode, "smtps");
+    assert_eq!(relay.username, "relay-user");
+    assert_eq!(relay.password, "relay-pass");
+    assert_eq!(relay.from, "fwd@full.test");
+}
+
+#[test]
+fn blank_env_var_clears_file_value() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = write_config(
+        &dir,
+        r#"
+[tls]
+cert_path = "/tmp/cert.pem"
+key_path = "/tmp/key.pem"
+
+[security]
+internal_auth_token = "file-secret"
+
+[relay]
+host = "relay.test"
+"#,
+    );
+
+    let from_file = load_with(&[("CONFIG_FILE", path.as_str())]).expect("loads");
+    assert!(from_file.tls_cert_path.is_some());
+    assert!(from_file.internal_auth_token.is_some());
+    assert!(from_file.smtp_relay.is_some());
+
+    let cleared = load_with(&[
+        ("CONFIG_FILE", path.as_str()),
+        ("TLS_CERT_PATH", ""),
+        ("TLS_KEY_PATH", ""),
+        ("INTERNAL_AUTH_TOKEN", ""),
+        ("SMTP_RELAY_HOST", ""),
+    ])
+    .expect("loads");
+    assert!(cleared.tls_cert_path.is_none());
+    assert!(cleared.tls_key_path.is_none());
+    assert!(cleared.internal_auth_token.is_none());
+    assert!(cleared.smtp_relay.is_none());
+}
+
+#[test]
+fn file_bool_survives_absent_env_var_and_yields_to_present_one() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = write_config(
+        &dir,
+        "[auth]
+allow_none_non_loopback = true
+",
+    );
+
+    let file_only = load_with(&[("CONFIG_FILE", path.as_str())]).expect("loads");
+    assert!(file_only.auth.allow_non_loopback);
+
+    let disabled = load_with(&[
+        ("CONFIG_FILE", path.as_str()),
+        ("AUTH_NONE_ALLOW_NON_LOOPBACK", "0"),
+    ])
+    .expect("loads");
+    assert!(!disabled.auth.allow_non_loopback);
+}
+
+#[test]
+fn env_override_is_validated_against_file_values() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = write_config(
+        &dir,
+        r#"
+[retention]
+unread = "24h"
+read = "4h"
+"#,
+    );
+
+    // Dropping UNREAD_TTL_SECS below the file's read TTL must fail validation
+    // of the merged result, not of either source alone.
+    let error = load_with(&[("CONFIG_FILE", path.as_str()), ("UNREAD_TTL_SECS", "3600")])
+        .expect_err("merged config is invalid");
+    assert!(
+        error
+            .to_string()
+            .contains("READ_TTL_SECS cannot exceed UNREAD_TTL_SECS"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn config_file_pointing_at_a_directory_is_rejected() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().to_string_lossy().into_owned();
+    let error = load_with(&[("CONFIG_FILE", path.as_str())]).expect_err("must be rejected");
+    assert!(matches!(error, ConfigError::NotAFile { .. }));
+    assert!(error.to_string().contains("not a regular file"));
 }

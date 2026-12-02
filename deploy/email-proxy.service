@@ -9,15 +9,23 @@ User=email-proxy
 Group=email-proxy
 WorkingDirectory=/var/lib/email-proxy
 UMask=0077
-Environment=RUST_LOG=info
-Environment=MAIL_DOMAIN=example.org
-Environment=SMTP_HOSTNAME=mx.example.org
-Environment=SMTP_BIND=0.0.0.0:25
-Environment=HTTP_BIND=127.0.0.1:18025
-Environment=DATA_DIR=/var/lib/email-proxy/data
-Environment=PUBLIC_ORIGIN=https://inbox.example.org
-Environment=TLS_CERT_PATH=/etc/email-proxy/tls/fullchain.pem
-Environment=TLS_KEY_PATH=/etc/email-proxy/tls/privkey.pem
+# Configuration: all settings live in /etc/email-proxy/config.toml, which the
+# app finds on its own. Set CONFIG_FILE to use another path; a path set here
+# must exist. Environment variables override the file and still work alone, so
+# the lines below are examples — uncomment only what should beat the file.
+# See deploy/email-proxy.toml.example in the source tree for every key.
+#Environment=CONFIG_FILE=/etc/email-proxy/config.toml
+#Environment=MAIL_DOMAIN=example.org
+#Environment=SMTP_HOSTNAME=mx.example.org
+#Environment=SMTP_BIND=0.0.0.0:25
+#Environment=HTTP_BIND=127.0.0.1:18025
+#Environment=DATA_DIR=/var/lib/email-proxy/data
+#Environment=PUBLIC_ORIGIN=https://inbox.example.org
+#Environment=TLS_CERT_PATH=/etc/email-proxy/tls/fullchain.pem
+#Environment=TLS_KEY_PATH=/etc/email-proxy/tls/privkey.pem
+#Environment=RUST_LOG=info
+# Kept enabled: existing installations keep their secret and relay settings
+# here, and the leading '-' makes a missing file a no-op.
 EnvironmentFile=-/etc/email-proxy/relay.env
 ExecStart=/usr/local/bin/email-proxy
 ExecReload=/bin/kill -HUP $MAINPID

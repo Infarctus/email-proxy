@@ -47,8 +47,10 @@ dependencies beyond the OS.
 ### Docker Compose
 
 ```sh
-# Edit MAIL_DOMAIN, SMTP_HOSTNAME, PUBLIC_ORIGIN and INTERNAL_AUTH_TOKEN in compose.yml
-# (builds locally by default, or uncomment `image: ghcr.io/infarctus/email-proxy:latest`)
+# Either edit MAIL_DOMAIN, SMTP_HOSTNAME, PUBLIC_ORIGIN and INTERNAL_AUTH_TOKEN in
+# compose.yml, or mount a config file: copy deploy/email-proxy.toml.example to
+# ./email-proxy.toml, uncomment CONFIG_FILE and the config volume in compose.yml.
+# (Builds locally by default, or uncomment `image: ghcr.io/infarctus/email-proxy:latest`.)
 docker compose up -d
 ```
 
@@ -71,6 +73,17 @@ Open `http://127.0.0.1:18025` directly when `AUTH_MODE=none` is set. To test hea
 
 ```sh
 curl -H 'X-Auth-User: 100001' http://127.0.0.1:18025/api/me
+```
+
+A file-based local run is equivalent. Copy the annotated example to
+`./email-proxy.toml` (picked up automatically) and adjust `data_dir`, `smtp_bind`
+and `[auth]` first: the example assumes a systemd install with a privileged SMTP
+port and `/var/lib/email-proxy/data`.
+
+```sh
+cp deploy/email-proxy.toml.example email-proxy.toml
+$EDITOR email-proxy.toml
+./target/release/email-proxy
 ```
 
 `GET /healthz` is unauthenticated and reports SMTP liveness.
@@ -134,6 +147,11 @@ address model:
 
 ### Auth configuration variables
 
+In the config file these live under `[auth]` (`mode`, `user_header`,
+`name_header`, `internal_header`, `anonymous_user_id`, `anonymous_user_name`,
+`allow_none_non_loopback`) and `[security]` (`internal_auth_token`). The
+environment names below keep working and override the file.
+
 | Variable | Default | Purpose |
 |---|---|---|
 | `AUTH_MODE` | `header` | `header` (trust gateway headers) or `none` (no authentication) |
@@ -144,7 +162,53 @@ address model:
 | `AUTH_ANONYMOUS_USER_NAME` | `Anonymous` | Fixed display name in `none` mode |
 | `AUTH_NONE_ALLOW_NON_LOOPBACK` | `false` | Set to `1` to allow `AUTH_MODE=none` on a non-loopback `HTTP_BIND` |
 
-## Configuration (environment variables)
+## Configuration
+
+Configuration lives in one TOML file. `deploy/email-proxy.toml.example`
+documents every key; copy it and edit. The app reads the first of:
+
+1. `CONFIG_FILE`, if set — and that path must exist, so a typo or a broken
+   mount is a startup error instead of a silent default. An empty value
+   disables file discovery altogether (pure environment-variable operation);
+2. `/etc/email-proxy/config.toml` (systemd deployments);
+3. `./email-proxy.toml` in the working directory.
+
+Every section and key is optional, so a partial file changes only what it
+mentions, and no file at all behaves exactly like the old environment-only
+setup. Three properties are worth knowing:
+
+- **Unknown keys are rejected.** A misspelled key fails startup with the file
+  name and line, instead of being silently ignored the way an unknown or
+  unparsable environment variable is.
+- **Values are typed.** Durations take `30m`, `24h`, `90d` or plain seconds;
+  sizes take `512KiB`, `15MiB`, `1GiB` or plain bytes; booleans are `true`/`false`.
+- **Environment variables still work and override the file**, keeping Docker,
+  Kubernetes and secret stores working unchanged.
+
+Precedence, highest first: environment variable, config file, built-in default.
+Derived defaults are unchanged: `smtp_hostname` comes from `mail_domain`,
+`public_origin` from `mail_domain`, `relay.from` from `mail_domain`, and
+`relay.tls` from `relay.port` (smtps on 465, else starttls).
+
+A file holding `INTERNAL_AUTH_TOKEN` or a relay password should be `chmod 600`
+(or `root:email-proxy` with `0640`); the app warns at startup when such a file is
+group-writable or accessible to anyone outside its group. Relative paths inside the file (`data_dir`,
+TLS paths) resolve against the working directory, not against the file's own
+directory — which is why the systemd unit pins `WorkingDirectory`.
+
+The container image bakes `SMTP_BIND`, `HTTP_BIND` and `DATA_DIR` in as image
+environment variables. Environment variables win over the file, so those three
+keys in a mounted `config.toml` have no effect inside the container; set your own
+values in compose's `environment:` (which beats the image values) if you need
+something different. Omitting them from compose does not cancel the image ones.
+For the same reason, drop `MAIL_DOMAIN`, `SMTP_HOSTNAME`, `PUBLIC_ORIGIN` and
+`AUTH_MODE` from `compose.yml` when you switch it to a mounted file, and make
+sure the file is readable by uid `10001`.
+
+### Environment variables (override layer)
+
+The names below are unchanged — the file is simply the primary source now. A
+variable that is unset defers to the file, then to the built-in default.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -158,12 +222,14 @@ address model:
 | `INTERNAL_AUTH_TOKEN` | *(unset)* | Shared secret required in `X-Internal-Auth` (recommended; header configurable via `INTERNAL_AUTH_HEADER`) |
 | `RUST_LOG` | `info` | Log filter (`tracing` syntax) |
 
-Retention (seconds): `UNREAD_TTL_SECS` (24h), `READ_TTL_SECS` (4h),
-`PERMANENT_UNREAD_TTL_SECS` (7d), `PERMANENT_READ_TTL_SECS` (24h),
-`IDLE_UNLOCKED_TTL_SECS` (24h), `TOMBSTONE_TTL_SECS` (90d),
-`LOCK_DURATION_SECS` (7d), `MAX_LOCK_HORIZON_SECS` (7d).
+Retention (file section `[retention]`, durations): `UNREAD_TTL_SECS` (24h),
+`READ_TTL_SECS` (4h), `PERMANENT_UNREAD_TTL_SECS` (7d),
+`PERMANENT_READ_TTL_SECS` (24h), `IDLE_UNLOCKED_TTL_SECS` (24h),
+`TOMBSTONE_TTL_SECS` (90d), `LOCK_DURATION_SECS` (7d),
+`MAX_LOCK_HORIZON_SECS` (7d).
 
-Limits: `MAX_MESSAGE_BYTES` (15 MiB), `MAX_RECIPIENTS` (20),
+Limits (`[limits]` and `[limits.forwarding]`, sizes):
+`MAX_MESSAGE_BYTES` (15 MiB), `MAX_RECIPIENTS` (20),
 `MAX_TOTAL_BYTES` (1 GiB), `MAX_UNCLAIMED_BYTES` (256 MiB),
 `MAX_UNCLAIMED_MESSAGES` (500), `MAX_MESSAGES_PER_ADDRESS` (100),
 `MAX_BYTES_PER_ADDRESS` (64 MiB), `MAX_LOCKS_PER_USER` (50),
@@ -174,9 +240,10 @@ Limits: `MAX_MESSAGE_BYTES` (15 MiB), `MAX_RECIPIENTS` (20),
 `MAX_FORWARD_BYTES` (5 MiB), `MAX_FORWARD_INFLIGHT_BYTES` (64 MiB),
 `MAX_RELAY_EMAILS_PER_DAY` (100).
 
-Outbound relay (optional, enables email forwarding): `SMTP_RELAY_HOST`,
+Outbound relay (`[relay]`, optional, enables email forwarding): `SMTP_RELAY_HOST`,
 `SMTP_RELAY_PORT` (587), `SMTP_RELAY_TLS` (`starttls` or `smtps`),
-`SMTP_RELAY_USER`, `SMTP_RELAY_PASS`, `SMTP_RELAY_FROM`.
+`SMTP_RELAY_USER`, `SMTP_RELAY_PASS`, `SMTP_RELAY_FROM`. The relay is inactive
+until a host is set, whether it comes from the file or the environment.
 
 ## Production deployment
 
@@ -192,7 +259,12 @@ Outbound relay (optional, enables email forwarding): `SMTP_RELAY_HOST`,
    ```sh
    sudo install -m 0755 target/release/email-proxy /usr/local/bin/email-proxy
    sudo install -m 0644 deploy/email-proxy.service /etc/systemd/system/
-   # edit the unit: set your domain, origins and TLS paths
+   # The service reads this file as the email-proxy user, so it must be
+   # readable by that group: root:email-proxy with 0640, not root:root 0600.
+   sudo install -d -m 0750 -o root -g email-proxy /etc/email-proxy
+   sudo install -m 0640 -o root -g email-proxy deploy/email-proxy.toml.example /etc/email-proxy/config.toml
+   # edit /etc/email-proxy/config.toml: your domain, origins, TLS paths and
+   # AUTH_MODE. The service finds it there without any CONFIG_FILE.
    sudo systemctl daemon-reload && sudo systemctl enable --now email-proxy
    ```
 
@@ -209,9 +281,9 @@ Outbound relay (optional, enables email forwarding): `SMTP_RELAY_HOST`,
    copies the cert and sends SIGHUP so STARTTLS reloads without downtime.
 
 5. **Email forwarding (optional)**: most cloud providers block outbound
-   TCP 25. Configure an authenticated SMTP relay in
-   `/etc/email-proxy/relay.env` (see `deploy/relay.env.example`) or via container
-   environment variables.
+   TCP 25. Configure an authenticated SMTP relay in the `[relay]` section of
+   `/etc/email-proxy/config.toml`, or keep using `/etc/email-proxy/relay.env`
+   (see `deploy/relay.env.example`) or container environment variables.
 
 On SELinux systems (Fedora/RHEL), `deploy/email_proxy_nginx.te` is a policy
 module allowing nginx to connect to the loopback backend port (after loading it,

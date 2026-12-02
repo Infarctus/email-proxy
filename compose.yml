@@ -11,6 +11,13 @@ services:
       # Loopback-only HTTP UI/API (front with nginx, Caddy, Traefik, or Tailscale)
       - "127.0.0.1:18025:18025"
     environment:
+      # Recommended: keep every setting in one TOML file (see
+      # deploy/email-proxy.toml.example) and mount it read-only at the path
+      # below, then drop the individual variables. A path set here must exist.
+      # CONFIG_FILE: /etc/email-proxy/config.toml
+      #
+      # Environment variables are an override layer on top of the file, so they
+      # remain a working, file-free way to configure a container.
       MAIL_DOMAIN: example.org
       SMTP_HOSTNAME: mx.example.org
       PUBLIC_ORIGIN: https://inbox.example.org
@@ -31,6 +38,8 @@ services:
       # If using a host bind mount instead (e.g. ./data:/data), run `chown 10001:10001 ./data`
       # and append `:Z` on SELinux hosts (Fedora/RHEL).
       - email-proxy-data:/data
+      # Configuration file, when CONFIG_FILE is set above.
+      # - ./email-proxy.toml:/etc/email-proxy/config.toml:ro
       # Optional: mount Let's Encrypt certs for SMTP STARTTLS.
       # Files must be readable by uid 10001 (e.g. `install -m 0600 -o 10001 -g 10001 ...`),
       # append `:ro,Z` on SELinux hosts, and reload after renewal with:

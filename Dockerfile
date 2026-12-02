@@ -28,8 +28,12 @@ WORKDIR /data
 # Non-privileged SMTP port inside the container; publish as 25:2525 on the host.
 # HTTP binds 0.0.0.0 inside the container so host port publishing (127.0.0.1:18025:18025)
 # and sibling reverse-proxy containers can reach it.
-ENV RUST_LOG=info \
-    SMTP_BIND=0.0.0.0:2525 \
+#
+# These three variables override the same keys in a mounted config.toml, because
+# environment variables beat file values. Omitting them from compose.yml does not
+# cancel them; set them in compose's environment: if the container needs other
+# values.
+ENV SMTP_BIND=0.0.0.0:2525 \
     HTTP_BIND=0.0.0.0:18025 \
     DATA_DIR=/data
 

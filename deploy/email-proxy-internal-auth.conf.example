@@ -8,9 +8,13 @@
 #   2. Create /etc/nginx/snippets/email-proxy-internal-auth.conf (root:root, mode 0600):
 #        printf 'proxy_set_header X-Internal-Auth "%s";\n' "$SECRET" \
 #          | sudo install -o root -g root -m 0600 /dev/stdin /etc/nginx/snippets/email-proxy-internal-auth.conf
-#   3. Add the matching token to the systemd EnvironmentFile (/etc/email-proxy/relay.env,
-#      root:root, mode 0600):
-#        INTERNAL_AUTH_TOKEN=<same openssl rand -hex 32 output>
+#   3. Add the matching token to the app, either as
+#        [security] internal_auth_token = "<same openssl rand -hex 32 output>"
+#      in /etc/email-proxy/config.toml (root:email-proxy, mode 0640: the service
+#      reads it after dropping privileges), or as
+#        INTERNAL_AUTH_TOKEN=<same secret>
+#      in the optional systemd EnvironmentFile /etc/email-proxy/relay.env
+#      (root:root, mode 0600).
 #   4. Uncomment `include /etc/nginx/snippets/email-proxy-internal-auth.conf;` in the three
 #      upstream locations (/api/events, /api/, /) of your email-proxy vhost,
 #      then test with `sudo nginx -t`, restart email-proxy, and reload nginx.

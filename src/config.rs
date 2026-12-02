@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
+
+use crate::config_file::{self, ByteSize, ConfigError, FileConfig, TimeSpan};
 
 #[derive(Debug, Clone)]
 pub struct SmtpRelayConfig {
@@ -71,36 +74,58 @@ impl Default for AuthConfig {
 }
 
 impl AuthConfig {
-    fn from_env() -> Self {
-        let mut auth = Self::default();
-        if let Ok(mode) = env::var("AUTH_MODE")
-            && !mode.trim().is_empty()
-        {
-            match AuthMode::parse(&mode) {
-                Some(m) => auth.mode = m,
-                None => panic!(
-                    "invalid AUTH_MODE '{}': expected 'header' or 'none'",
-                    mode.trim()
-                ),
-            }
-        }
-        if let Ok(h) = env::var("AUTH_USER_HEADER") {
-            auth.user_header = h.trim().to_string();
-        }
-        if let Ok(h) = env::var("AUTH_NAME_HEADER") {
-            auth.name_header = h.trim().to_string();
-        }
-        if let Ok(h) = env::var("INTERNAL_AUTH_HEADER") {
-            auth.internal_header = h.trim().to_string();
-        }
-        if let Ok(id) = env::var("AUTH_ANONYMOUS_USER_ID") {
-            auth.anonymous_user_id = id.trim().to_string();
-        }
-        if let Ok(name) = env::var("AUTH_ANONYMOUS_USER_NAME") {
-            auth.anonymous_user_name = name.trim().to_string();
-        }
-        auth.allow_non_loopback = env_bool("AUTH_NONE_ALLOW_NON_LOOPBACK");
-        auth
+    /// Resolve the auth configuration from environment overrides, then the
+    /// file section, then the defaults.
+    fn resolve(env: &Env<'_>, file: &config_file::AuthSection) -> Result<Self, ConfigError> {
+        let defaults = Self::default();
+        Ok(Self {
+            mode: auth_mode(env, file.mode.as_deref())?,
+            user_header: pick(
+                env.trimmed("AUTH_USER_HEADER"),
+                file.user_header
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_string),
+                || defaults.user_header.clone(),
+            ),
+            name_header: pick(
+                env.trimmed("AUTH_NAME_HEADER"),
+                file.name_header
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_string),
+                || defaults.name_header.clone(),
+            ),
+            internal_header: pick(
+                env.trimmed("INTERNAL_AUTH_HEADER"),
+                file.internal_header
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_string),
+                || defaults.internal_header.clone(),
+            ),
+            anonymous_user_id: pick(
+                env.trimmed("AUTH_ANONYMOUS_USER_ID"),
+                file.anonymous_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_string),
+                || defaults.anonymous_user_id.clone(),
+            ),
+            anonymous_user_name: pick(
+                env.trimmed("AUTH_ANONYMOUS_USER_NAME"),
+                file.anonymous_user_name
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_string),
+                || defaults.anonymous_user_name.clone(),
+            ),
+            allow_non_loopback: pick(
+                env.bool("AUTH_NONE_ALLOW_NON_LOOPBACK"),
+                file.allow_none_non_loopback,
+                || false,
+            ),
+        })
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -163,6 +188,72 @@ fn is_valid_header_name(name: &str) -> bool {
         })
 }
 
+/// Every environment variable the loader reads.
+///
+/// The loader reads this list once into a map, so a key is consulted whether or
+/// not a config file sets the same value, and the "nothing was dropped" test can
+/// compare the list against the documented set.
+pub const ENV_KEYS: &[&str] = &[
+    // Server
+    "MAIL_DOMAIN",
+    "SMTP_HOSTNAME",
+    "SMTP_BIND",
+    "HTTP_BIND",
+    "DATA_DIR",
+    "PUBLIC_ORIGIN",
+    "RUST_LOG",
+    // TLS
+    "TLS_CERT_PATH",
+    "TLS_KEY_PATH",
+    // Auth
+    "AUTH_MODE",
+    "AUTH_USER_HEADER",
+    "AUTH_NAME_HEADER",
+    "INTERNAL_AUTH_HEADER",
+    "AUTH_ANONYMOUS_USER_ID",
+    "AUTH_ANONYMOUS_USER_NAME",
+    "AUTH_NONE_ALLOW_NON_LOOPBACK",
+    "INTERNAL_AUTH_TOKEN",
+    // Retention
+    "UNREAD_TTL_SECS",
+    "READ_TTL_SECS",
+    "PERMANENT_UNREAD_TTL_SECS",
+    "PERMANENT_READ_TTL_SECS",
+    "MAX_LOCK_HORIZON_SECS",
+    "LOCK_DURATION_SECS",
+    "IDLE_UNLOCKED_TTL_SECS",
+    "TOMBSTONE_TTL_SECS",
+    // Limits
+    "MAX_MESSAGE_BYTES",
+    "MAX_RECIPIENTS",
+    "MAX_TOTAL_BYTES",
+    "MAX_UNCLAIMED_BYTES",
+    "MAX_UNCLAIMED_MESSAGES",
+    "MAX_MESSAGES_PER_ADDRESS",
+    "MAX_BYTES_PER_ADDRESS",
+    "MAX_LOCKS_PER_USER",
+    "MAX_PERMANENT_PER_USER",
+    "MAX_CONNS_PER_IP",
+    "MAX_SMTP_CONNS_GLOBAL",
+    "MAX_SMTP_INFLIGHT_BYTES",
+    "MAX_MSGS_PER_IP_PER_MIN",
+    "MAX_SSE_PER_USER",
+    "MAX_PASSWORD_CONCURRENCY",
+    // Forwarding
+    "MAX_FORWARD_BYTES",
+    "MAX_FORWARD_INFLIGHT_BYTES",
+    "MAX_RELAY_EMAILS_PER_DAY",
+    // Outbound relay
+    "SMTP_RELAY_HOST",
+    "SMTP_RELAY_PORT",
+    "SMTP_RELAY_TLS",
+    "SMTP_RELAY_USER",
+    "SMTP_RELAY_PASS",
+    "SMTP_RELAY_FROM",
+    // Config file location
+    config_file::CONFIG_FILE_ENV,
+];
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub mail_domain: String,
@@ -175,6 +266,10 @@ pub struct Config {
     pub public_origin: String,
     pub internal_auth_token: Option<String>,
     pub auth: AuthConfig,
+    /// Effective `tracing` filter: `RUST_LOG`, else `server.log`, else `info`.
+    pub log_level: String,
+    /// Config file the values came from, if any.
+    pub config_file: Option<PathBuf>,
 
     // Retention & lock rules (seconds)
     pub unread_ttl_secs: i64,
@@ -211,32 +306,112 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn from_env() -> Self {
-        let mail_domain = env_str("MAIL_DOMAIN", "example.org").to_ascii_lowercase();
-        let smtp_hostname =
-            env_str("SMTP_HOSTNAME", &format!("mx.{mail_domain}")).to_ascii_lowercase();
-        let smtp_bind = env_str("SMTP_BIND", "0.0.0.0:25");
-        let http_bind = env_str("HTTP_BIND", "127.0.0.1:18025");
-        let data_dir = PathBuf::from(env_str("DATA_DIR", "./data"));
-        let public_origin = env_str("PUBLIC_ORIGIN", &format!("https://inbox.{mail_domain}"));
+    /// Load the configuration from the environment only.
+    pub fn load_from_env() -> Result<Self, ConfigError> {
+        Self::load_from(|key| env::var(key).ok())
+    }
 
-        let tls_cert_path = env::var("TLS_CERT_PATH")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from);
-        let tls_key_path = env::var("TLS_KEY_PATH")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from);
-        let internal_auth_token = env::var("INTERNAL_AUTH_TOKEN")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+    /// Load the configuration from a configuration file plus environment
+    /// overrides.
+    ///
+    /// Precedence, highest first: environment variable, config file value,
+    /// built-in default. `get` is called once for every key in [`ENV_KEYS`],
+    /// whether or not a file already supplies the same value.
+    pub fn load_from<F>(get: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let values: BTreeMap<&'static str, String> = ENV_KEYS
+            .iter()
+            .filter_map(|key| get(key).map(|value| (*key, value)))
+            .collect();
+        let env = Env(&values);
 
-        let smtp_relay = Self::relay_from_env(&mail_domain);
-        let auth = AuthConfig::from_env();
+        let path = config_file::discover(env.raw(config_file::CONFIG_FILE_ENV))?;
+        let file = match &path {
+            Some(found) => config_file::load(found)?,
+            None => FileConfig::default(),
+        };
 
-        let cfg = Self {
+        let config = Self::merge(&env, &file, path)?;
+        config
+            .validate()
+            .map_err(|message| ConfigError::Invalid { message })?;
+        Ok(config)
+    }
+
+    fn merge(
+        env: &Env<'_>,
+        file: &FileConfig,
+        config_file_path: Option<PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        let mail_domain = pick(
+            env.string("MAIL_DOMAIN"),
+            file.server.mail_domain.clone(),
+            || "example.org".to_string(),
+        )
+        .to_ascii_lowercase();
+        let smtp_hostname = pick(
+            env.string("SMTP_HOSTNAME"),
+            file.server.smtp_hostname.clone(),
+            || format!("mx.{mail_domain}"),
+        )
+        .to_ascii_lowercase();
+        let smtp_bind = pick(
+            env.string("SMTP_BIND"),
+            file.server.smtp_bind.clone(),
+            || "0.0.0.0:25".to_string(),
+        );
+        let http_bind = pick(
+            env.string("HTTP_BIND"),
+            file.server.http_bind.clone(),
+            || "127.0.0.1:18025".to_string(),
+        );
+        let data_dir = pick(
+            env.string("DATA_DIR").map(PathBuf::from),
+            file.server.data_dir.clone(),
+            || PathBuf::from("./data"),
+        );
+        let public_origin = pick(
+            env.string("PUBLIC_ORIGIN"),
+            file.server.public_origin.clone(),
+            || format!("https://inbox.{mail_domain}"),
+        );
+        let log_level = pick(env.string("RUST_LOG"), file.server.log.clone(), || {
+            "info".to_string()
+        });
+
+        // Blank variables are an explicit "off" for these optional settings, so
+        // a file value can be cleared per deployment; an absent variable defers
+        // to the file.
+        let tls_cert_path = resolve_optional(
+            env_optional(env, "TLS_CERT_PATH", |value| PathBuf::from(value)),
+            file.tls
+                .cert_path
+                .clone()
+                .filter(|path| !path.as_os_str().is_empty()),
+        );
+        let tls_key_path = resolve_optional(
+            env_optional(env, "TLS_KEY_PATH", |value| PathBuf::from(value)),
+            file.tls
+                .key_path
+                .clone()
+                .filter(|path| !path.as_os_str().is_empty()),
+        );
+        let internal_auth_token = resolve_optional(
+            env_optional(env, "INTERNAL_AUTH_TOKEN", str::to_string),
+            file.security
+                .internal_auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        );
+
+        let auth = AuthConfig::resolve(env, &file.auth)?;
+        let smtp_relay = Self::relay(env, file.relay.as_ref(), &mail_domain);
+
+        Ok(Self {
             mail_domain,
             smtp_hostname,
             smtp_bind,
@@ -245,61 +420,228 @@ impl Config {
             tls_cert_path,
             tls_key_path,
             public_origin,
+            log_level,
+            config_file: config_file_path,
             internal_auth_token,
             auth,
-            unread_ttl_secs: env_i64("UNREAD_TTL_SECS", 24 * 3600),
-            read_ttl_secs: env_i64("READ_TTL_SECS", 4 * 3600),
-            permanent_unread_ttl_secs: env_i64("PERMANENT_UNREAD_TTL_SECS", 7 * 24 * 3600),
-            permanent_read_ttl_secs: env_i64("PERMANENT_READ_TTL_SECS", 24 * 3600),
-            lock_duration_secs: env_i64("LOCK_DURATION_SECS", 7 * 24 * 3600),
-            max_lock_horizon_secs: env_i64("MAX_LOCK_HORIZON_SECS", 7 * 24 * 3600),
-            idle_unlocked_ttl_secs: env_i64("IDLE_UNLOCKED_TTL_SECS", 24 * 3600),
-            tombstone_ttl_secs: env_i64("TOMBSTONE_TTL_SECS", 90 * 24 * 3600),
-            max_message_bytes: env_usize("MAX_MESSAGE_BYTES", 15 * 1024 * 1024),
-            max_recipients: env_usize("MAX_RECIPIENTS", 20),
-            max_total_bytes: env_u64("MAX_TOTAL_BYTES", 1024 * 1024 * 1024),
-            max_unclaimed_bytes: env_u64("MAX_UNCLAIMED_BYTES", 256 * 1024 * 1024),
-            max_unclaimed_messages: env_usize("MAX_UNCLAIMED_MESSAGES", 500),
-            max_messages_per_address: env_usize("MAX_MESSAGES_PER_ADDRESS", 100),
-            max_bytes_per_address: env_u64("MAX_BYTES_PER_ADDRESS", 64 * 1024 * 1024),
-            max_locks_per_user: env_usize("MAX_LOCKS_PER_USER", 50),
-            max_permanent_per_user: env_usize("MAX_PERMANENT_PER_USER", 5),
-            max_conns_per_ip: env_usize("MAX_CONNS_PER_IP", 10),
-            max_smtp_conns_global: env_usize("MAX_SMTP_CONNS_GLOBAL", 64),
-            max_smtp_inflight_bytes: env_usize("MAX_SMTP_INFLIGHT_BYTES", 64 * 1024 * 1024),
-            max_msgs_per_ip_per_min: env_usize("MAX_MSGS_PER_IP_PER_MIN", 30),
-            max_sse_per_user: env_usize("MAX_SSE_PER_USER", 8),
-            max_password_concurrency: env_usize("MAX_PASSWORD_CONCURRENCY", 4),
-            max_forward_bytes: env_usize("MAX_FORWARD_BYTES", 5 * 1024 * 1024),
-            max_forward_inflight_bytes: env_usize("MAX_FORWARD_INFLIGHT_BYTES", 64 * 1024 * 1024),
-            max_relay_emails_per_user_per_day: env_usize("MAX_RELAY_EMAILS_PER_DAY", 100),
+            unread_ttl_secs: pick(
+                env.i64("UNREAD_TTL_SECS"),
+                file_secs("retention.unread", file.retention.unread.as_ref())?,
+                || 24 * 3600,
+            ),
+            read_ttl_secs: pick(
+                env.i64("READ_TTL_SECS"),
+                file_secs("retention.read", file.retention.read.as_ref())?,
+                || 4 * 3600,
+            ),
+            permanent_unread_ttl_secs: pick(
+                env.i64("PERMANENT_UNREAD_TTL_SECS"),
+                file_secs(
+                    "retention.permanent_unread",
+                    file.retention.permanent_unread.as_ref(),
+                )?,
+                || 7 * 24 * 3600,
+            ),
+            permanent_read_ttl_secs: pick(
+                env.i64("PERMANENT_READ_TTL_SECS"),
+                file_secs(
+                    "retention.permanent_read",
+                    file.retention.permanent_read.as_ref(),
+                )?,
+                || 24 * 3600,
+            ),
+            lock_duration_secs: pick(
+                env.i64("LOCK_DURATION_SECS"),
+                file_secs(
+                    "retention.lock_duration",
+                    file.retention.lock_duration.as_ref(),
+                )?,
+                || 7 * 24 * 3600,
+            ),
+            max_lock_horizon_secs: pick(
+                env.i64("MAX_LOCK_HORIZON_SECS"),
+                file_secs(
+                    "retention.max_lock_horizon",
+                    file.retention.max_lock_horizon.as_ref(),
+                )?,
+                || 7 * 24 * 3600,
+            ),
+            idle_unlocked_ttl_secs: pick(
+                env.i64("IDLE_UNLOCKED_TTL_SECS"),
+                file_secs(
+                    "retention.idle_unlocked",
+                    file.retention.idle_unlocked.as_ref(),
+                )?,
+                || 24 * 3600,
+            ),
+            tombstone_ttl_secs: pick(
+                env.i64("TOMBSTONE_TTL_SECS"),
+                file_secs("retention.tombstone", file.retention.tombstone.as_ref())?,
+                || 90 * 24 * 3600,
+            ),
+            max_message_bytes: pick(
+                env.usize("MAX_MESSAGE_BYTES"),
+                file_bytes_usize(
+                    "limits.max_message_bytes",
+                    file.limits.max_message_bytes.as_ref(),
+                )?,
+                || 15 * 1024 * 1024,
+            ),
+            max_recipients: pick(
+                env.usize("MAX_RECIPIENTS"),
+                file.limits.max_recipients,
+                || 20,
+            ),
+            max_total_bytes: pick(
+                env.u64("MAX_TOTAL_BYTES"),
+                file_bytes(
+                    "limits.max_total_bytes",
+                    file.limits.max_total_bytes.as_ref(),
+                )?,
+                || 1024 * 1024 * 1024,
+            ),
+            max_unclaimed_bytes: pick(
+                env.u64("MAX_UNCLAIMED_BYTES"),
+                file_bytes(
+                    "limits.max_unclaimed_bytes",
+                    file.limits.max_unclaimed_bytes.as_ref(),
+                )?,
+                || 256 * 1024 * 1024,
+            ),
+            max_unclaimed_messages: pick(
+                env.usize("MAX_UNCLAIMED_MESSAGES"),
+                file.limits.max_unclaimed_messages,
+                || 500,
+            ),
+            max_messages_per_address: pick(
+                env.usize("MAX_MESSAGES_PER_ADDRESS"),
+                file.limits.max_messages_per_address,
+                || 100,
+            ),
+            max_bytes_per_address: pick(
+                env.u64("MAX_BYTES_PER_ADDRESS"),
+                file_bytes(
+                    "limits.max_bytes_per_address",
+                    file.limits.max_bytes_per_address.as_ref(),
+                )?,
+                || 64 * 1024 * 1024,
+            ),
+            max_locks_per_user: pick(
+                env.usize("MAX_LOCKS_PER_USER"),
+                file.limits.max_locks_per_user,
+                || 50,
+            ),
+            max_permanent_per_user: pick(
+                env.usize("MAX_PERMANENT_PER_USER"),
+                file.limits.max_permanent_per_user,
+                || 5,
+            ),
+            max_conns_per_ip: pick(
+                env.usize("MAX_CONNS_PER_IP"),
+                file.limits.max_conns_per_ip,
+                || 10,
+            ),
+            max_smtp_conns_global: pick(
+                env.usize("MAX_SMTP_CONNS_GLOBAL"),
+                file.limits.max_smtp_conns_global,
+                || 64,
+            ),
+            max_smtp_inflight_bytes: pick(
+                env.usize("MAX_SMTP_INFLIGHT_BYTES"),
+                file_bytes_usize(
+                    "limits.max_smtp_inflight_bytes",
+                    file.limits.max_smtp_inflight_bytes.as_ref(),
+                )?,
+                || 64 * 1024 * 1024,
+            ),
+            max_msgs_per_ip_per_min: pick(
+                env.usize("MAX_MSGS_PER_IP_PER_MIN"),
+                file.limits.max_msgs_per_ip_per_min,
+                || 30,
+            ),
+            max_sse_per_user: pick(
+                env.usize("MAX_SSE_PER_USER"),
+                file.limits.max_sse_per_user,
+                || 8,
+            ),
+            max_password_concurrency: pick(
+                env.usize("MAX_PASSWORD_CONCURRENCY"),
+                file.limits.max_password_concurrency,
+                || 4,
+            ),
+            max_forward_bytes: pick(
+                env.usize("MAX_FORWARD_BYTES"),
+                file_bytes_usize(
+                    "limits.forwarding.max_forward_bytes",
+                    file.limits.forwarding.max_forward_bytes.as_ref(),
+                )?,
+                || 5 * 1024 * 1024,
+            ),
+            max_forward_inflight_bytes: pick(
+                env.usize("MAX_FORWARD_INFLIGHT_BYTES"),
+                file_bytes_usize(
+                    "limits.forwarding.max_forward_inflight_bytes",
+                    file.limits.forwarding.max_forward_inflight_bytes.as_ref(),
+                )?,
+                || 64 * 1024 * 1024,
+            ),
+            max_relay_emails_per_user_per_day: pick(
+                env.usize("MAX_RELAY_EMAILS_PER_DAY"),
+                file.limits.forwarding.max_relay_emails_per_day,
+                || 100,
+            ),
             smtp_relay,
-        };
-        cfg.validate().expect("invalid configuration");
-        cfg
+        })
     }
 
-    fn relay_from_env(mail_domain: &str) -> Option<SmtpRelayConfig> {
-        let host = env::var("SMTP_RELAY_HOST")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
-        let port = env::var("SMTP_RELAY_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(587);
-        let username = env_str("SMTP_RELAY_USER", "");
-        let password = env_str("SMTP_RELAY_PASS", "");
-        let from = env::var("SMTP_RELAY_FROM")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("forward@{mail_domain}"));
-        let tls_mode = env_str(
-            "SMTP_RELAY_TLS",
-            if port == 465 { "smtps" } else { "starttls" },
-        )
-        .to_ascii_lowercase();
+    fn relay(
+        env: &Env<'_>,
+        file: Option<&config_file::RelaySection>,
+        mail_domain: &str,
+    ) -> Option<SmtpRelayConfig> {
+        let host = resolve_optional(
+            env_optional(env, "SMTP_RELAY_HOST", str::to_string),
+            file.and_then(|relay| relay.host.as_deref())
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_string),
+        )?;
+        let port = pick(
+            env.u16("SMTP_RELAY_PORT"),
+            file.and_then(|relay| relay.port),
+            || 587,
+        );
+        let username = pick(
+            env.string("SMTP_RELAY_USER"),
+            file.and_then(|relay| relay.username.clone()),
+            String::new,
+        );
+        let password = pick(
+            env.string("SMTP_RELAY_PASS"),
+            file.and_then(|relay| relay.password.clone()),
+            String::new,
+        );
+        let from = pick(
+            env.non_empty("SMTP_RELAY_FROM"),
+            file.and_then(|relay| relay.from.as_deref())
+                .map(str::trim)
+                .filter(|from| !from.is_empty())
+                .map(str::to_string),
+            || format!("forward@{mail_domain}"),
+        );
+        let tls_mode = pick(
+            env.string("SMTP_RELAY_TLS")
+                .map(|value| value.to_ascii_lowercase()),
+            file.and_then(|relay| relay.tls.clone())
+                .map(|value| value.to_ascii_lowercase()),
+            || {
+                if port == 465 {
+                    "smtps".to_string()
+                } else {
+                    "starttls".to_string()
+                }
+            },
+        );
         Some(SmtpRelayConfig {
             host,
             port,
@@ -450,24 +792,6 @@ fn is_valid_dns_name(name: &str) -> bool {
     })
 }
 
-fn env_str(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-fn env_i64(key: &str, default: i64) -> i64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_u64(key: &str, default: u64) -> u64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 fn is_loopback_bind(bind: &str) -> bool {
     if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
         return addr.ip().is_loopback();
@@ -487,15 +811,131 @@ fn is_loopback_bind(bind: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn env_bool(key: &str) -> bool {
-    env::var(key)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+/// Environment values, keyed by the names in [`ENV_KEYS`].
+struct Env<'a>(&'a BTreeMap<&'static str, String>);
+
+impl<'a> Env<'a> {
+    fn raw(&self, key: &str) -> Option<&'a str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    /// Value as-is, matching the historical behaviour of `env_str`.
+    fn string(&self, key: &str) -> Option<String> {
+        self.raw(key).map(str::to_string)
+    }
+
+    fn trimmed(&self, key: &str) -> Option<String> {
+        self.raw(key).map(|value| value.trim().to_string())
+    }
+
+    /// Trimmed value, or `None` when it is absent or blank.
+    fn non_empty(&self, key: &str) -> Option<String> {
+        self.trimmed(key).filter(|value| !value.is_empty())
+    }
+
+    /// Unparsable numbers fall back to the default, as they always have.
+    fn i64(&self, key: &str) -> Option<i64> {
+        self.raw(key).and_then(|value| value.parse().ok())
+    }
+
+    fn u64(&self, key: &str) -> Option<u64> {
+        self.raw(key).and_then(|value| value.parse().ok())
+    }
+
+    fn u16(&self, key: &str) -> Option<u16> {
+        self.raw(key).and_then(|value| value.parse().ok())
+    }
+
+    fn usize(&self, key: &str) -> Option<usize> {
+        self.raw(key).and_then(|value| value.parse().ok())
+    }
+
+    fn bool(&self, key: &str) -> Option<bool> {
+        self.raw(key).map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+    }
 }
 
-fn env_usize(key: &str, default: usize) -> usize {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+/// Environment value if present, else the file value, else the default.
+fn pick<T>(env: Option<T>, file: Option<T>, default: impl FnOnce() -> T) -> T {
+    env.or(file).unwrap_or_else(default)
+}
+
+/// `Some(None)` when the variable is present but blank, meaning an explicit
+/// "unset this"; `None` when it is absent, meaning "defer to the file".
+fn env_optional<T>(env: &Env<'_>, key: &str, convert: impl FnOnce(&str) -> T) -> Option<Option<T>> {
+    env.raw(key).map(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(convert(trimmed))
+        }
+    })
+}
+
+fn resolve_optional<T>(env: Option<Option<T>>, file: Option<T>) -> Option<T> {
+    match env {
+        Some(explicit) => explicit,
+        None => file,
+    }
+}
+
+fn auth_mode(env: &Env<'_>, file_mode: Option<&str>) -> Result<AuthMode, ConfigError> {
+    if let Some(raw) = env.raw("AUTH_MODE") {
+        let value = raw.trim();
+        if !value.is_empty() {
+            return AuthMode::parse(value).ok_or_else(|| ConfigError::Invalid {
+                message: format!("invalid AUTH_MODE '{value}': expected 'header' or 'none'"),
+            });
+        }
+    }
+    if let Some(raw) = file_mode {
+        let value = raw.trim();
+        if !value.is_empty() {
+            return AuthMode::parse(value).ok_or_else(|| ConfigError::Invalid {
+                message: format!("invalid auth.mode '{value}': expected 'header' or 'none'"),
+            });
+        }
+    }
+    Ok(AuthMode::Header)
+}
+
+fn file_secs(key: &str, value: Option<&TimeSpan>) -> Result<Option<i64>, ConfigError> {
+    match value {
+        None => Ok(None),
+        Some(span) => span
+            .secs()
+            .map(Some)
+            .map_err(|message| ConfigError::Invalid {
+                message: format!("{key}: {message}"),
+            }),
+    }
+}
+
+fn file_bytes(key: &str, value: Option<&ByteSize>) -> Result<Option<u64>, ConfigError> {
+    match value {
+        None => Ok(None),
+        Some(size) => size
+            .bytes()
+            .map(Some)
+            .map_err(|message| ConfigError::Invalid {
+                message: format!("{key}: {message}"),
+            }),
+    }
+}
+
+fn file_bytes_usize(key: &str, value: Option<&ByteSize>) -> Result<Option<usize>, ConfigError> {
+    match file_bytes(key, value)? {
+        None => Ok(None),
+        Some(bytes) => usize::try_from(bytes)
+            .map(Some)
+            .map_err(|_| ConfigError::Invalid {
+                message: format!("{key}: {bytes} bytes does not fit in memory"),
+            }),
+    }
 }

@@ -1,0 +1,108 @@
+# email-proxy configuration file
+#
+# Copy to /etc/email-proxy/config.toml (systemd) or email-proxy.toml in the
+# working directory, then start the binary. Set CONFIG_FILE=/path/to/file to
+# use another location; a path given there must exist.
+#
+# Every section and key is optional: with no file at all the built-in defaults
+# below apply, and environment variables still override any value set here
+# (see the README for the variable names). Unknown keys are rejected at startup
+# with the file name and line, so a typo fails loudly instead of being ignored.
+#
+# Durations accept an integer number of seconds or a string with a unit:
+# s, m, h, d. Sizes accept an integer number of bytes or a string with a unit:
+# B, KiB, MiB, GiB (binary multiples).
+
+[server]
+# Domain this server accepts mail for (catch-all). Must contain a dot.
+mail_domain = "example.org"
+# Hostname announced in the SMTP banner; defaults to mx.<mail_domain>.
+smtp_hostname = "mx.example.org"
+# Listen addresses. SMTP 25 needs privilege; the container uses 2525.
+smtp_bind = "0.0.0.0:25"
+# Loopback by design: put an authenticating reverse proxy in front of it.
+http_bind = "127.0.0.1:18025"
+# SQLite database and message blobs. The built-in default is ./data; this
+# example uses the systemd install path. Relative paths resolve against the
+# working directory, not against this file, so prefer an absolute path.
+data_dir = "/var/lib/email-proxy/data"
+# Public origin used by the CSRF guard; must match the browser URL.
+public_origin = "https://inbox.example.org"
+# tracing filter, the equivalent of RUST_LOG.
+log = "info"
+
+[tls]
+# PEM files for SMTP STARTTLS. Omit both to disable STARTTLS. The certificate
+# is reloaded on SIGHUP, so a certbot deploy hook can refresh it without
+# restarting the service.
+# cert_path = "/etc/email-proxy/tls/fullchain.pem"
+# key_path = "/etc/email-proxy/tls/privkey.pem"
+
+[auth]
+# "header" (the built-in default): trust the identity headers a fronting proxy
+# injects. "none" disables authentication entirely — one fixed identity for
+# every request — and is only safe on a trusted network.
+mode = "header"
+user_header = "X-Auth-User"
+name_header = "X-Auth-Name"
+internal_header = "X-Internal-Auth"
+anonymous_user_id = "anonymous"
+anonymous_user_name = "Anonymous"
+# Required for AUTH_MODE=none on a non-loopback HTTP bind. Only enable on a
+# trusted network.
+# allow_none_non_loopback = false
+
+[security]
+# Shared secret the proxy must send in internal_header. Strongly recommended in
+# "header" mode: without it any local process can impersonate any user. Keep
+# this file at mode 0600 (or root:email-proxy 0640) when it holds a secret.
+# Generate one with: openssl rand -hex 32
+# internal_auth_token = "paste-the-generated-secret-here"
+
+[retention]
+# How long mail stays readable. "read" must not exceed "unread".
+unread = "24h"
+read = "4h"
+permanent_unread = "7d"
+permanent_read = "24h"
+# Lock and tombstone rules.
+lock_duration = "7d"
+max_lock_horizon = "7d"
+idle_unlocked = "24h"
+tombstone = "90d"
+
+[limits]
+# Message and per-address quotas.
+max_message_bytes = "15MiB"
+max_recipients = 20
+max_total_bytes = "1GiB"
+max_unclaimed_bytes = "256MiB"
+max_unclaimed_messages = 500
+max_messages_per_address = 100
+max_bytes_per_address = "64MiB"
+max_locks_per_user = 50
+max_permanent_per_user = 5
+# Connection, rate and concurrency limits (anti-DoS).
+max_conns_per_ip = 10
+max_smtp_conns_global = 64
+max_smtp_inflight_bytes = "64MiB"
+max_msgs_per_ip_per_min = 30
+max_sse_per_user = 8
+max_password_concurrency = 4
+
+[limits.forwarding]
+max_forward_bytes = "5MiB"
+max_forward_inflight_bytes = "64MiB"
+max_relay_emails_per_day = 100
+
+# Outbound SMTP relay, used for email forwarding. Optional and left commented
+# out on purpose: a copied file must not start forwarding to a placeholder.
+# The relay is inactive unless a host is set. Many providers block outbound
+# port 25, so relay through an authenticated submission port.
+# [relay]
+# host = "smtp.example.org"
+# port = 587
+# tls = "starttls"    # starttls or smtps; defaults to smtps on port 465
+# username = "forward@example.org"
+# password = "<mailbox password>"
+# from = "forward@example.org"    # defaults to forward@<mail_domain>

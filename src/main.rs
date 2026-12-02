@@ -1,4 +1,5 @@
 mod config;
+mod config_file;
 mod forward;
 mod http;
 mod mime;
@@ -26,13 +27,47 @@ use crate::store::Store;
 async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    // Configuration is resolved before the logger starts so that `server.log`
+    // in the config file can stand in for `RUST_LOG`.
+    let config = match Config::load_from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("configuration error: {error}");
+            std::process::exit(1);
+        }
+    };
 
-    let config = Arc::new(Config::from_env());
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| {
+            EnvFilter::try_new(&config.log_level).map_err(|error| {
+                eprintln!(
+                    "configuration warning: invalid log filter '{}': {error}; using 'info'",
+                    config.log_level
+                );
+                error
+            })
+        })
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    match &config.config_file {
+        Some(path) => {
+            tracing::info!(path = %path.display(), "Loaded configuration file");
+            // Re-read only to see whether the file itself holds a secret: the
+            // permission advice is about this file, not about values that an
+            // environment override supplied or replaced.
+            if let Ok(file) = config_file::load(path)
+                && let Some(warning) = config_file::secret_permissions_warning(path, &file)
+            {
+                tracing::warn!("{warning}");
+            }
+        }
+        None => tracing::debug!(
+            "No configuration file found; using environment variables and built-in defaults"
+        ),
+    }
+
+    let config = Arc::new(config);
     match config.auth.mode {
         AuthMode::None if config.internal_auth_token.is_some() => tracing::warn!(
             user_id = %config.auth.anonymous_user_id,
