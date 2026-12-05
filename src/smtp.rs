@@ -291,6 +291,813 @@ pub async fn serve(
     }
 }
 
+struct Session {
+    peer: SocketAddr,
+    config: Arc<Config>,
+    store: Store,
+    tls: SharedTls,
+    tracker: Arc<Mutex<RateTracker>>,
+    events_tx: broadcast::Sender<MailEvent>,
+    forwarder: Forwarder,
+    data_byte_budget: Arc<Semaphore>,
+    is_tls: bool,
+    greeted: bool,
+    mail_from: Option<String>,
+    rcpt_to: Vec<(String, String)>,
+    rcpt_seen: HashSet<String>,
+}
+
+enum Next {
+    Continue,
+    Close,
+    StartTls(TlsAcceptor),
+}
+
+impl Session {
+    fn reset_envelope(&mut self) {
+        self.mail_from = None;
+        self.rcpt_to.clear();
+        self.rcpt_seen.clear();
+    }
+
+    fn record_msg(&self) {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_msg(self.peer.ip());
+    }
+
+    async fn reply(
+        &self,
+        reader: &mut TokioBufReader<SmtpStream>,
+        msg: &str,
+    ) -> std::io::Result<()> {
+        write_line(reader.get_mut(), msg).await
+    }
+
+    async fn run(mut self, mut reader: TokioBufReader<SmtpStream>) {
+        if self
+            .reply(
+                &mut reader,
+                &format!("220 {} ESMTP Ready", self.config.smtp_hostname),
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let mut line_buf = Vec::with_capacity(512);
+        let mut cmd_count: usize = 0;
+
+        loop {
+            line_buf.clear();
+            match read_bounded_line(&mut reader, &mut line_buf, MAX_CMD_LINE_BYTES).await {
+                Ok(ReadLineStatus::Ok) => {}
+                Ok(ReadLineStatus::Eof) => return,
+                Ok(ReadLineStatus::TooLong) => {
+                    let _ = self.reply(&mut reader, "500 5.5.2 Line too long").await;
+                    return;
+                }
+                Err(_) => return,
+            }
+
+            cmd_count += 1;
+            if cmd_count > MAX_COMMANDS_PER_SESSION {
+                let _ = self
+                    .reply(&mut reader, "421 4.4.5 Too many commands, try again later")
+                    .await;
+                return;
+            }
+
+            let line = String::from_utf8_lossy(&line_buf);
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.trim().is_empty() {
+                if self
+                    .reply(&mut reader, "500 5.5.2 Empty command")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+
+            let (verb_raw, arg_raw) = match trimmed.split_once(' ') {
+                Some((v, a)) => (v, a.trim()),
+                None => (trimmed, ""),
+            };
+            let verb = verb_raw.to_ascii_uppercase();
+
+            match self.dispatch(&mut reader, verb.as_str(), arg_raw).await {
+                Next::Continue => {}
+                Next::Close => return,
+                Next::StartTls(acceptor) => {
+                    let plain = match reader.into_inner() {
+                        SmtpStream::Plain(s) => s,
+                        SmtpStream::Tls(_) => return,
+                    };
+                    match timeout(Duration::from_secs(20), acceptor.accept(plain)).await {
+                        Ok(Ok(tls_stream)) => {
+                            reader = TokioBufReader::new(SmtpStream::Tls(Box::new(tls_stream)));
+                            self.is_tls = true;
+                            self.greeted = false;
+                            self.reset_envelope();
+                        }
+                        _ => return,
+                    }
+                }
+            }
+        }
+    }
+
+    async fn dispatch(
+        &mut self,
+        reader: &mut TokioBufReader<SmtpStream>,
+        verb: &str,
+        arg: &str,
+    ) -> Next {
+        match verb {
+            "EHLO" => self.handle_ehlo(reader, arg).await,
+            "HELO" => self.handle_helo(reader, arg).await,
+            "STARTTLS" => self.handle_starttls(reader).await,
+            "MAIL" => self.handle_mail(reader, arg).await,
+            "RCPT" => self.handle_rcpt(reader, arg).await,
+            "DATA" => self.handle_data(reader).await,
+            "RSET" => {
+                self.reset_envelope();
+                let _ = self.reply(reader, "250 2.0.0 Ok").await;
+                Next::Continue
+            }
+            "NOOP" => {
+                let _ = self.reply(reader, "250 2.0.0 Ok").await;
+                Next::Continue
+            }
+            "VRFY" => {
+                let _ = self
+                    .reply(
+                        reader,
+                        "252 2.0.0 Cannot VRFY user, but will accept message",
+                    )
+                    .await;
+                Next::Continue
+            }
+            "EXPN" | "HELP" | "AUTH" | "BDAT" | "ETRN" | "TURN" => {
+                let _ = self
+                    .reply(reader, "502 5.5.1 Command not implemented")
+                    .await;
+                Next::Continue
+            }
+            "QUIT" => {
+                let _ = self.reply(reader, "221 2.0.0 Bye").await;
+                Next::Close
+            }
+            _ => {
+                let _ = self.reply(reader, "500 5.5.2 Command not recognized").await;
+                Next::Continue
+            }
+        }
+    }
+
+    async fn handle_ehlo(&mut self, reader: &mut TokioBufReader<SmtpStream>, arg: &str) -> Next {
+        if arg.is_empty() {
+            let _ = self.reply(reader, "501 5.5.4 Syntax: EHLO hostname").await;
+            return Next::Continue;
+        }
+        self.greeted = true;
+        self.reset_envelope();
+
+        let has_tls = !self.is_tls && self.tls.read().unwrap().is_some();
+        let mut lines = vec![
+            format!("250-{}", self.config.smtp_hostname),
+            format!("250-SIZE {}", self.config.max_message_bytes),
+            "250-8BITMIME".to_string(),
+        ];
+        if has_tls {
+            lines.push("250-STARTTLS".to_string());
+        }
+        lines.push("250 PIPELINING".to_string());
+        let resp = lines.join("\r\n");
+        if self.reply(reader, &resp).await.is_err() {
+            return Next::Close;
+        }
+        Next::Continue
+    }
+
+    async fn handle_helo(&mut self, reader: &mut TokioBufReader<SmtpStream>, arg: &str) -> Next {
+        if arg.is_empty() {
+            let _ = self.reply(reader, "501 5.5.4 Syntax: HELO hostname").await;
+            return Next::Continue;
+        }
+        self.greeted = true;
+        self.reset_envelope();
+        if self
+            .reply(reader, &format!("250 {}", self.config.smtp_hostname))
+            .await
+            .is_err()
+        {
+            return Next::Close;
+        }
+        Next::Continue
+    }
+
+    async fn handle_starttls(&mut self, reader: &mut TokioBufReader<SmtpStream>) -> Next {
+        if self.is_tls {
+            let _ = self.reply(reader, "503 5.5.1 TLS already active").await;
+            return Next::Continue;
+        }
+        if !reader.buffer().is_empty() {
+            let _ = self
+                .reply(reader, "501 5.5.4 Pipelining not allowed before STARTTLS")
+                .await;
+            return Next::Close;
+        }
+        let acceptor = self.tls.read().unwrap().clone();
+        let Some(acceptor) = acceptor else {
+            let _ = self.reply(reader, "454 4.7.0 TLS not available").await;
+            return Next::Continue;
+        };
+        if self
+            .reply(reader, "220 2.0.0 Ready to start TLS")
+            .await
+            .is_err()
+        {
+            return Next::Close;
+        }
+        Next::StartTls(acceptor)
+    }
+
+    async fn handle_mail(&mut self, reader: &mut TokioBufReader<SmtpStream>, arg: &str) -> Next {
+        if !self.greeted {
+            let _ = self.reply(reader, "503 5.5.1 Send EHLO/HELO first").await;
+            return Next::Continue;
+        }
+        if self.mail_from.is_some() {
+            let _ = self
+                .reply(reader, "503 5.5.1 Sender already specified")
+                .await;
+            return Next::Continue;
+        }
+        let Some(addr) = parse_envelope_addr(arg, "FROM:") else {
+            let _ = self
+                .reply(reader, "501 5.1.7 Syntax: MAIL FROM:<address>")
+                .await;
+            return Next::Continue;
+        };
+        if let Some(declared_size) = parse_size_param(arg)
+            && declared_size > self.config.max_message_bytes
+        {
+            let _ = self
+                .reply(reader, "552 5.3.4 Message size exceeds fixed maximum")
+                .await;
+            return Next::Continue;
+        }
+        self.mail_from = Some(addr);
+        self.rcpt_to.clear();
+        self.rcpt_seen.clear();
+        let _ = self.reply(reader, "250 2.1.0 Ok").await;
+        Next::Continue
+    }
+
+    async fn handle_rcpt(&mut self, reader: &mut TokioBufReader<SmtpStream>, arg: &str) -> Next {
+        if self.mail_from.is_none() {
+            let _ = self
+                .reply(reader, "503 5.5.1 Need MAIL command first")
+                .await;
+            return Next::Continue;
+        }
+        let Some(raw_addr) = parse_envelope_addr(arg, "TO:") else {
+            let _ = self
+                .reply(reader, "501 5.1.3 Syntax: RCPT TO:<address>")
+                .await;
+            return Next::Continue;
+        };
+        if self.rcpt_to.len() >= self.config.max_recipients {
+            let _ = self.reply(reader, "452 4.5.3 Too many recipients").await;
+            return Next::Continue;
+        }
+        let Some((lp_raw, domain_raw)) = raw_addr.rsplit_once('@') else {
+            let _ = self
+                .reply(reader, "550 5.1.1 Invalid recipient address")
+                .await;
+            return Next::Continue;
+        };
+        if !domain_raw.eq_ignore_ascii_case(&self.config.mail_domain) {
+            let _ = self.reply(reader, "550 5.7.1 Relaying denied").await;
+            return Next::Continue;
+        }
+        match Store::normalize_local_part(lp_raw, &self.config.mail_domain) {
+            Ok(normalized) => {
+                if self.rcpt_seen.insert(normalized.clone()) {
+                    self.rcpt_to.push((normalized, raw_addr));
+                }
+                let _ = self.reply(reader, "250 2.1.5 Ok").await;
+            }
+            Err(_) => {
+                let _ = self
+                    .reply(reader, "550 5.1.1 Invalid recipient local part")
+                    .await;
+            }
+        }
+        Next::Continue
+    }
+
+    async fn handle_data(&mut self, reader: &mut TokioBufReader<SmtpStream>) -> Next {
+        if self.mail_from.is_none() || self.rcpt_to.is_empty() {
+            let _ = self
+                .reply(reader, "503 5.5.1 Need MAIL and RCPT commands first")
+                .await;
+            return Next::Continue;
+        }
+
+        let within_rate = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_msg_rate(self.peer.ip(), self.config.max_msgs_per_ip_per_min);
+        if !within_rate {
+            let _ = self
+                .reply(reader, "421 4.7.0 Rate limit exceeded, try again later")
+                .await;
+            return Next::Close;
+        }
+
+        if self
+            .reply(reader, "354 End data with <CR><LF>.<CR><LF>")
+            .await
+            .is_err()
+        {
+            return Next::Close;
+        }
+
+        match timeout(
+            DATA_READ_TIMEOUT,
+            read_smtp_data(
+                reader,
+                self.config.max_message_bytes,
+                &self.data_byte_budget,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(DataReadResult::Ok(raw_bytes, _data_permits))) => {
+                self.record_msg();
+                let reply = self.deliver_data(raw_bytes).await;
+                if self.reply(reader, reply).await.is_err() {
+                    return Next::Close;
+                }
+                drop(_data_permits);
+                Next::Continue
+            }
+            Ok(Ok(DataReadResult::TooLarge)) => {
+                self.record_msg();
+                let _ = self
+                    .reply(reader, "552 5.3.4 Message size exceeds fixed maximum")
+                    .await;
+                Next::Close
+            }
+            Ok(Ok(DataReadResult::Busy)) => {
+                let _ = self
+                    .reply(reader, "451 4.3.0 Server busy, try again later")
+                    .await;
+                Next::Close
+            }
+            Ok(Err(_)) | Err(_) => Next::Close,
+        }
+    }
+
+    /// Parse the message once, resolve routing for every recipient, then deliver
+    /// without holding any store lock across network I/O. Returns the SMTP reply.
+    async fn deliver_data(&mut self, raw_bytes: Vec<u8>) -> &'static str {
+        let from_str = self.mail_from.take().unwrap_or_default();
+        let recipients = std::mem::take(&mut self.rcpt_to);
+        self.rcpt_seen.clear();
+        let now = Store::now_secs();
+        let raw_arc = Arc::new(raw_bytes);
+        let peer_ip = self.peer.ip();
+        let byte_len = raw_arc.len();
+
+        let st_plan = self.store.clone();
+        let raw_for_plan = raw_arc.clone();
+        let from_for_plan = from_str.clone();
+        let plan_res = tokio::task::spawn_blocking(move || {
+            let fallback_to = recipients
+                .first()
+                .map(|(_, raw_rcpt)| raw_rcpt.as_str())
+                .unwrap_or("");
+            let summary = mime::parse_summary(&raw_for_plan, &from_for_plan, fallback_to);
+
+            let mut seen_routed: HashSet<String> = HashSet::new();
+            let mut planned: Vec<(String, DeliveryPlan)> = Vec::with_capacity(recipients.len());
+            for (lp, raw_rcpt) in recipients {
+                match st_plan.resolve_delivery_plan(&lp, now) {
+                    Ok(plan) => match &plan {
+                        DeliveryPlan::Blackhole => {
+                            planned.push((raw_rcpt, plan));
+                        }
+                        DeliveryPlan::Deliver {
+                            routed_local_part, ..
+                        } => {
+                            if seen_routed.insert(routed_local_part.clone()) {
+                                planned.push((raw_rcpt, plan));
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        tracing::error!(
+                            peer = %peer_ip,
+                            local_part = %lp,
+                            error = %e,
+                            "Failed to resolve delivery plan"
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+            Ok((summary, planned))
+        })
+        .await;
+
+        match plan_res {
+            Ok(Ok((summary, planned))) => {
+                let ctx = DeliveryCtx {
+                    store: self.store.clone(),
+                    forwarder: self.forwarder.clone(),
+                    events_tx: self.events_tx.clone(),
+                    fallback_owner: self.config.auth.anonymous_user_id.clone(),
+                    now,
+                    peer_ip,
+                    raw: raw_arc,
+                    summary: Arc::new(summary),
+                    from: from_str,
+                    is_tls: self.is_tls,
+                    byte_len,
+                    deadline: Instant::now() + DATA_FORWARD_DEADLINE,
+                };
+                deliver_planned(ctx, planned).await
+            }
+            _ => "451 4.3.0 Temporary local storage failure",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DeliveryCtx {
+    store: Store,
+    forwarder: Forwarder,
+    events_tx: broadcast::Sender<MailEvent>,
+    fallback_owner: String,
+    now: i64,
+    peer_ip: IpAddr,
+    raw: Arc<Vec<u8>>,
+    summary: Arc<mime::ParsedSummary>,
+    from: String,
+    is_tls: bool,
+    byte_len: usize,
+    deadline: Instant,
+}
+
+async fn deliver_planned(ctx: DeliveryCtx, planned: Vec<(String, DeliveryPlan)>) -> &'static str {
+    let mut outcomes: Vec<RcptDeliveryOutcome> = Vec::new();
+    let mut no_store_tasks: JoinSet<RcptDeliveryOutcome> = JoinSet::new();
+    let mut store_plans: Vec<(String, DeliveryPlan)> = Vec::new();
+
+    for (raw_rcpt, plan) in planned {
+        match plan {
+            DeliveryPlan::Blackhole => {
+                tracing::info!(
+                    peer = %ctx.peer_ip,
+                    rcpt = %raw_rcpt,
+                    "Blackholed inbound mail (relay bounce or tombstoned address)"
+                );
+                outcomes.push(RcptDeliveryOutcome::Discarded);
+            }
+            DeliveryPlan::Deliver { no_store: true, .. } => {
+                let task_ctx = ctx.clone();
+                no_store_tasks
+                    .spawn(async move { forward_without_store(task_ctx, raw_rcpt, plan).await });
+            }
+            other => store_plans.push((raw_rcpt, other)),
+        }
+    }
+
+    // Process stored deliveries (Case 2 temp locked + forward & Case 3 normal store)
+    for (raw_rcpt, plan) in store_plans {
+        if matches!(plan, DeliveryPlan::Deliver { .. }) {
+            outcomes.push(store_recipient(&ctx, raw_rcpt, plan).await);
+        }
+    }
+
+    // Wait for all concurrent no-store forward tasks
+    while let Some(joined) = no_store_tasks.join_next().await {
+        match joined {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(_) => outcomes.push(RcptDeliveryOutcome::TempFailure),
+        }
+    }
+
+    let (reply, partial_failure) = select_data_reply(&outcomes);
+    if partial_failure {
+        tracing::warn!(
+            peer = %ctx.peer_ip,
+            outcomes = ?outcomes,
+            "Partial delivery failure across recipients; returning 250 to avoid duplicate retries"
+        );
+    }
+    reply
+}
+
+/// Case 1: Permanent + forwarding enabled. Try a direct no-store forward and
+/// spill the message into the inbox if forwarding fails or times out.
+async fn forward_without_store(
+    ctx: DeliveryCtx,
+    raw_rcpt: String,
+    plan: DeliveryPlan,
+) -> RcptDeliveryOutcome {
+    let DeliveryPlan::Deliver {
+        routed_local_part,
+        owner_id,
+        is_permanent,
+        forward_email_enabled,
+        forward_email_target,
+        forward_webhook_enabled,
+        forward_webhook_target,
+        ..
+    } = plan
+    else {
+        return RcptDeliveryOutcome::TempFailure;
+    };
+
+    let fwd_owner = owner_id
+        .clone()
+        .unwrap_or_else(|| ctx.fallback_owner.clone());
+
+    let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+    let outcome = if remaining.is_zero() {
+        crate::forward::ForwardOutcome {
+            all_succeeded: false,
+            error: Some("Forwarding deadline exceeded; saved to inbox".to_string()),
+        }
+    } else {
+        match timeout(
+            remaining,
+            ctx.forwarder.deliver(
+                &ctx.store,
+                ctx.now,
+                fwd_owner.as_str(),
+                &raw_rcpt,
+                &ctx.from,
+                is_permanent,
+                true,
+                forward_email_enabled,
+                forward_email_target.as_deref(),
+                forward_webhook_enabled,
+                forward_webhook_target.as_deref(),
+                Arc::clone(&ctx.raw),
+            ),
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(_) => crate::forward::ForwardOutcome {
+                all_succeeded: false,
+                error: Some("Forwarding timed out; saved to inbox".to_string()),
+            },
+        }
+    };
+
+    if outcome.all_succeeded {
+        let st_rec = ctx.store.clone();
+        let lp_rec = routed_local_part.clone();
+        let now = ctx.now;
+        let _ = tokio::task::spawn_blocking(move || {
+            st_rec.record_forward_outcome(&lp_rec, now, None);
+        })
+        .await;
+        tracing::info!(
+            peer = %ctx.peer_ip,
+            local_part = %routed_local_part,
+            bytes = ctx.byte_len,
+            tls = ctx.is_tls,
+            "Direct-forwarded permanent mail (no-store)"
+        );
+        let _ = ctx.events_tx.send(MailEvent {
+            kind: MailEventKind::Forwarded,
+            local_part: routed_local_part,
+            owner_id,
+        });
+        RcptDeliveryOutcome::Delivered
+    } else {
+        // Spill-to-store fallback so mail is never lost!
+        let st_spill = ctx.store.clone();
+        let lp_spill = routed_local_part.clone();
+        let from_spill = ctx.from.clone();
+        let rcpt_spill = raw_rcpt;
+        let raw_spill = ctx.raw.clone();
+        let sum_spill = ctx.summary.clone();
+        let err_spill = outcome.error.clone();
+        let now = ctx.now;
+
+        match tokio::task::spawn_blocking(move || {
+            let res = st_spill.ingest_parsed_message(
+                &lp_spill,
+                &from_spill,
+                &rcpt_spill,
+                &raw_spill,
+                &sum_spill,
+                now,
+            );
+            if !matches!(res, Err(StoreError::Tombstoned)) {
+                st_spill.record_forward_outcome(&lp_spill, now, err_spill.as_deref());
+            }
+            res
+        })
+        .await
+        {
+            Ok(Ok((msg_id, stored_owner))) => {
+                tracing::warn!(
+                    peer = %ctx.peer_ip,
+                    local_part = %routed_local_part,
+                    msg_id = %msg_id,
+                    error = ?outcome.error,
+                    "Direct forward failed; spilled to permanent inbox"
+                );
+                let _ = ctx.events_tx.send(MailEvent {
+                    kind: MailEventKind::Mail,
+                    local_part: routed_local_part,
+                    owner_id: stored_owner,
+                });
+                RcptDeliveryOutcome::Delivered
+            }
+            Ok(Err(StoreError::Tombstoned)) => {
+                tracing::info!(
+                    peer = %ctx.peer_ip,
+                    local_part = %routed_local_part,
+                    "Discarded spilled mail for tombstoned address"
+                );
+                RcptDeliveryOutcome::Discarded
+            }
+            Ok(Err(StoreError::StorageFull)) => RcptDeliveryOutcome::StorageFull,
+            _ => RcptDeliveryOutcome::TempFailure,
+        }
+    }
+}
+
+/// Store one recipient's message, then schedule any per-address forwards.
+async fn store_recipient(
+    ctx: &DeliveryCtx,
+    raw_rcpt: String,
+    plan: DeliveryPlan,
+) -> RcptDeliveryOutcome {
+    let DeliveryPlan::Deliver {
+        routed_local_part,
+        owner_id,
+        is_permanent,
+        forward_email_enabled,
+        forward_email_target,
+        forward_webhook_enabled,
+        forward_webhook_target,
+        ..
+    } = plan
+    else {
+        return RcptDeliveryOutcome::TempFailure;
+    };
+
+    let st_store = ctx.store.clone();
+    let lp_store = routed_local_part.clone();
+    let from_store = ctx.from.clone();
+    let rcpt_store = raw_rcpt.clone();
+    let raw_store = ctx.raw.clone();
+    let sum_store = ctx.summary.clone();
+    let now = ctx.now;
+
+    match tokio::task::spawn_blocking(move || {
+        st_store.ingest_parsed_message(
+            &lp_store,
+            &from_store,
+            &rcpt_store,
+            &raw_store,
+            &sum_store,
+            now,
+        )
+    })
+    .await
+    {
+        Ok(Ok((msg_id, stored_owner))) => {
+            tracing::info!(
+                peer = %ctx.peer_ip,
+                local_part = %routed_local_part,
+                msg_id = %msg_id,
+                bytes = ctx.byte_len,
+                tls = ctx.is_tls,
+                "Accepted inbound mail"
+            );
+            let _ = ctx.events_tx.send(MailEvent {
+                kind: MailEventKind::Mail,
+                local_part: routed_local_part.clone(),
+                owner_id: stored_owner.clone(),
+            });
+
+            // Case 2: Spawn bounded background forward for temporary locked address
+            if forward_email_enabled || forward_webhook_enabled {
+                spawn_background_forward(
+                    ctx,
+                    raw_rcpt,
+                    routed_local_part,
+                    owner_id,
+                    stored_owner,
+                    is_permanent,
+                    forward_email_enabled,
+                    forward_email_target,
+                    forward_webhook_enabled,
+                    forward_webhook_target,
+                );
+            }
+            RcptDeliveryOutcome::Delivered
+        }
+        Ok(Err(StoreError::Tombstoned)) => {
+            tracing::info!(
+                peer = %ctx.peer_ip,
+                local_part = %routed_local_part,
+                "Discarded mail for tombstoned address"
+            );
+            RcptDeliveryOutcome::Discarded
+        }
+        Ok(Err(StoreError::StorageFull)) => RcptDeliveryOutcome::StorageFull,
+        _ => RcptDeliveryOutcome::TempFailure,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_background_forward(
+    ctx: &DeliveryCtx,
+    raw_rcpt: String,
+    routed_local_part: String,
+    owner_id: Option<String>,
+    stored_owner: Option<String>,
+    is_permanent: bool,
+    forward_email_enabled: bool,
+    forward_email_target: Option<String>,
+    forward_webhook_enabled: bool,
+    forward_webhook_target: Option<String>,
+) {
+    if let Some(_slot) = ctx.forwarder.try_reserve_bg_slot() {
+        let ctx_bg = ctx.clone();
+        let raw_bg = ctx.raw.clone();
+        let rcpt_bg = raw_rcpt.clone();
+        let lp_bg = routed_local_part;
+        let owner_bg = owner_id
+            .or(stored_owner)
+            .unwrap_or_else(|| ctx.fallback_owner.clone());
+        tokio::spawn(async move {
+            let _slot = _slot;
+            let bg_now = Store::now_secs();
+            let outcome = ctx_bg
+                .forwarder
+                .deliver(
+                    &ctx_bg.store,
+                    bg_now,
+                    owner_bg.as_str(),
+                    &rcpt_bg,
+                    &ctx_bg.from,
+                    is_permanent,
+                    false,
+                    forward_email_enabled,
+                    forward_email_target.as_deref(),
+                    forward_webhook_enabled,
+                    forward_webhook_target.as_deref(),
+                    raw_bg,
+                )
+                .await;
+            let _ = tokio::task::spawn_blocking(move || {
+                ctx_bg.store.record_forward_outcome(
+                    &lp_bg,
+                    Store::now_secs(),
+                    outcome.error.as_deref(),
+                );
+            })
+            .await;
+        });
+    } else {
+        tracing::warn!(
+            local_part = %routed_local_part,
+            "Background forward queue busy; skipping forward (message saved to inbox)"
+        );
+        let st_bg = ctx.store.clone();
+        let lp_busy = routed_local_part;
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                st_bg.record_forward_outcome(
+                    &lp_busy,
+                    Store::now_secs(),
+                    Some("Background forward queue busy; message saved to inbox"),
+                );
+            })
+            .await;
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: TcpStream,
@@ -303,697 +1110,23 @@ async fn handle_connection(
     forwarder: Forwarder,
     data_byte_budget: Arc<Semaphore>,
 ) {
-    let mut reader = TokioBufReader::new(SmtpStream::Plain(stream));
-    let mut is_tls = false;
-    let mut greeted = false;
-    let mut mail_from: Option<String> = None;
-    let mut rcpt_to: Vec<(String, String)> = Vec::new();
-    let mut rcpt_seen: HashSet<String> = HashSet::new();
-
-    if write_line(
-        reader.get_mut(),
-        &format!("220 {} ESMTP Ready", config.smtp_hostname),
-    )
-    .await
-    .is_err()
-    {
-        return;
-    }
-
-    let mut line_buf = Vec::with_capacity(512);
-    let mut cmd_count: usize = 0;
-
-    loop {
-        line_buf.clear();
-        match read_bounded_line(&mut reader, &mut line_buf, MAX_CMD_LINE_BYTES).await {
-            Ok(ReadLineStatus::Ok) => {}
-            Ok(ReadLineStatus::Eof) => return,
-            Ok(ReadLineStatus::TooLong) => {
-                let _ = write_line(reader.get_mut(), "500 5.5.2 Line too long").await;
-                return;
-            }
-            Err(_) => return,
-        }
-
-        cmd_count += 1;
-        if cmd_count > MAX_COMMANDS_PER_SESSION {
-            let _ = write_line(
-                reader.get_mut(),
-                "421 4.4.5 Too many commands, try again later",
-            )
-            .await;
-            return;
-        }
-
-        let line = String::from_utf8_lossy(&line_buf);
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.trim().is_empty() {
-            if write_line(reader.get_mut(), "500 5.5.2 Empty command")
-                .await
-                .is_err()
-            {
-                return;
-            }
-            continue;
-        }
-
-        let (verb_raw, arg_raw) = match trimmed.split_once(' ') {
-            Some((v, a)) => (v, a.trim()),
-            None => (trimmed, ""),
-        };
-        let verb = verb_raw.to_ascii_uppercase();
-
-        match verb.as_str() {
-            "EHLO" => {
-                if arg_raw.is_empty() {
-                    let _ = write_line(reader.get_mut(), "501 5.5.4 Syntax: EHLO hostname").await;
-                    continue;
-                }
-                greeted = true;
-                mail_from = None;
-                rcpt_to.clear();
-                rcpt_seen.clear();
-
-                let has_tls = !is_tls && tls.read().unwrap().is_some();
-                let mut lines = vec![
-                    format!("250-{}", config.smtp_hostname),
-                    format!("250-SIZE {}", config.max_message_bytes),
-                    "250-8BITMIME".to_string(),
-                ];
-                if has_tls {
-                    lines.push("250-STARTTLS".to_string());
-                }
-                lines.push("250 PIPELINING".to_string());
-                let resp = lines.join("\r\n");
-                if write_line(reader.get_mut(), &resp).await.is_err() {
-                    return;
-                }
-            }
-            "HELO" => {
-                if arg_raw.is_empty() {
-                    let _ = write_line(reader.get_mut(), "501 5.5.4 Syntax: HELO hostname").await;
-                    continue;
-                }
-                greeted = true;
-                mail_from = None;
-                rcpt_to.clear();
-                rcpt_seen.clear();
-                if write_line(reader.get_mut(), &format!("250 {}", config.smtp_hostname))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            "STARTTLS" => {
-                if is_tls {
-                    let _ = write_line(reader.get_mut(), "503 5.5.1 TLS already active").await;
-                    continue;
-                }
-                if !reader.buffer().is_empty() {
-                    let _ = write_line(
-                        reader.get_mut(),
-                        "501 5.5.4 Pipelining not allowed before STARTTLS",
-                    )
-                    .await;
-                    return;
-                }
-                let acceptor = tls.read().unwrap().clone();
-                let Some(acceptor) = acceptor else {
-                    let _ = write_line(reader.get_mut(), "454 4.7.0 TLS not available").await;
-                    continue;
-                };
-                if write_line(reader.get_mut(), "220 2.0.0 Ready to start TLS")
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let plain = match reader.into_inner() {
-                    SmtpStream::Plain(s) => s,
-                    SmtpStream::Tls(_) => return,
-                };
-                match timeout(Duration::from_secs(20), acceptor.accept(plain)).await {
-                    Ok(Ok(tls_stream)) => {
-                        reader = TokioBufReader::new(SmtpStream::Tls(Box::new(tls_stream)));
-                        is_tls = true;
-                        greeted = false;
-                        mail_from = None;
-                        rcpt_to.clear();
-                        rcpt_seen.clear();
-                    }
-                    _ => return,
-                }
-            }
-            "MAIL" => {
-                if !greeted {
-                    let _ = write_line(reader.get_mut(), "503 5.5.1 Send EHLO/HELO first").await;
-                    continue;
-                }
-                if mail_from.is_some() {
-                    let _ =
-                        write_line(reader.get_mut(), "503 5.5.1 Sender already specified").await;
-                    continue;
-                }
-                let Some(addr) = parse_envelope_addr(arg_raw, "FROM:") else {
-                    let _ =
-                        write_line(reader.get_mut(), "501 5.1.7 Syntax: MAIL FROM:<address>").await;
-                    continue;
-                };
-                if let Some(declared_size) = parse_size_param(arg_raw)
-                    && declared_size > config.max_message_bytes
-                {
-                    let _ = write_line(
-                        reader.get_mut(),
-                        "552 5.3.4 Message size exceeds fixed maximum",
-                    )
-                    .await;
-                    continue;
-                }
-                mail_from = Some(addr);
-                rcpt_to.clear();
-                rcpt_seen.clear();
-                let _ = write_line(reader.get_mut(), "250 2.1.0 Ok").await;
-            }
-            "RCPT" => {
-                if mail_from.is_none() {
-                    let _ = write_line(reader.get_mut(), "503 5.5.1 Need MAIL command first").await;
-                    continue;
-                }
-                let Some(raw_addr) = parse_envelope_addr(arg_raw, "TO:") else {
-                    let _ =
-                        write_line(reader.get_mut(), "501 5.1.3 Syntax: RCPT TO:<address>").await;
-                    continue;
-                };
-                if rcpt_to.len() >= config.max_recipients {
-                    let _ = write_line(reader.get_mut(), "452 4.5.3 Too many recipients").await;
-                    continue;
-                }
-                let Some((lp_raw, domain_raw)) = raw_addr.rsplit_once('@') else {
-                    let _ =
-                        write_line(reader.get_mut(), "550 5.1.1 Invalid recipient address").await;
-                    continue;
-                };
-                if !domain_raw.eq_ignore_ascii_case(&config.mail_domain) {
-                    let _ = write_line(reader.get_mut(), "550 5.7.1 Relaying denied").await;
-                    continue;
-                }
-                match Store::normalize_local_part(lp_raw, &config.mail_domain) {
-                    Ok(normalized) => {
-                        if rcpt_seen.insert(normalized.clone()) {
-                            rcpt_to.push((normalized, raw_addr));
-                        }
-                        let _ = write_line(reader.get_mut(), "250 2.1.5 Ok").await;
-                    }
-                    Err(_) => {
-                        let _ =
-                            write_line(reader.get_mut(), "550 5.1.1 Invalid recipient local part")
-                                .await;
-                    }
-                }
-            }
-            "DATA" => {
-                if mail_from.is_none() || rcpt_to.is_empty() {
-                    let _ = write_line(
-                        reader.get_mut(),
-                        "503 5.5.1 Need MAIL and RCPT commands first",
-                    )
-                    .await;
-                    continue;
-                }
-
-                let within_rate = tracker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .check_msg_rate(peer.ip(), config.max_msgs_per_ip_per_min);
-                if !within_rate {
-                    let _ = write_line(
-                        reader.get_mut(),
-                        "421 4.7.0 Rate limit exceeded, try again later",
-                    )
-                    .await;
-                    return;
-                }
-
-                if write_line(reader.get_mut(), "354 End data with <CR><LF>.<CR><LF>")
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-
-                match timeout(
-                    DATA_READ_TIMEOUT,
-                    read_smtp_data(&mut reader, config.max_message_bytes, &data_byte_budget),
-                )
-                .await
-                {
-                    Ok(Ok(DataReadResult::Ok(raw_bytes, _data_permits))) => {
-                        tracker
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_msg(peer.ip());
-                        let from_str = mail_from.take().unwrap_or_default();
-                        let recipients = std::mem::take(&mut rcpt_to);
-                        rcpt_seen.clear();
-                        let now = Store::now_secs();
-                        let raw_arc = Arc::new(raw_bytes);
-                        let peer_ip = peer.ip();
-                        let byte_len = raw_arc.len();
-
-                        // Step 1: Parse MIME summary ONCE + snapshot routing plans (no mutex held across I/O!)
-                        // Deduplicate routed targets so e.g. `foo+a` and `foo+b` deliver once to `foo`.
-                        let st_plan = store.clone();
-                        let raw_for_plan = raw_arc.clone();
-                        let from_for_plan = from_str.clone();
-                        let plan_res = tokio::task::spawn_blocking(move || {
-                            let fallback_to = recipients
-                                .first()
-                                .map(|(_, raw_rcpt)| raw_rcpt.as_str())
-                                .unwrap_or("");
-                            let summary =
-                                mime::parse_summary(&raw_for_plan, &from_for_plan, fallback_to);
-
-                            let mut seen_routed: HashSet<String> = HashSet::new();
-                            let mut planned: Vec<(String, DeliveryPlan)> =
-                                Vec::with_capacity(recipients.len());
-                            for (lp, raw_rcpt) in recipients {
-                                match st_plan.resolve_delivery_plan(&lp, now) {
-                                    Ok(plan) => match &plan {
-                                        DeliveryPlan::Blackhole => {
-                                            planned.push((raw_rcpt, plan));
-                                        }
-                                        DeliveryPlan::Deliver {
-                                            routed_local_part, ..
-                                        } => {
-                                            if seen_routed.insert(routed_local_part.clone()) {
-                                                planned.push((raw_rcpt, plan));
-                                            }
-                                        }
-                                    },
-                                    Err(e) => {
-                                        tracing::error!(
-                                            peer = %peer_ip,
-                                            local_part = %lp,
-                                            error = %e,
-                                            "Failed to resolve delivery plan"
-                                        );
-                                        return Err(e);
-                                    }
-                                }
-                            }
-                            Ok((summary, planned))
-                        })
-                        .await;
-
-                        let reply = match plan_res {
-                            Ok(Ok((summary, planned))) => {
-                                let summary = Arc::new(summary);
-                                let deadline = Instant::now() + DATA_FORWARD_DEADLINE;
-                                let mut outcomes: Vec<RcptDeliveryOutcome> = Vec::new();
-                                let mut no_store_tasks: JoinSet<RcptDeliveryOutcome> =
-                                    JoinSet::new();
-                                let mut store_plans: Vec<(String, DeliveryPlan)> = Vec::new();
-
-                                // Password-locked addresses carry no owner; attribute their
-                                // forwarding rate limit and relay quota to the single anonymous
-                                // identity instead of an empty user id.
-                                let fallback_owner = config.auth.anonymous_user_id.clone();
-
-                                for (raw_rcpt, plan) in planned {
-                                    match plan {
-                                        DeliveryPlan::Blackhole => {
-                                            tracing::info!(
-                                                peer = %peer_ip,
-                                                rcpt = %raw_rcpt,
-                                                "Blackholed inbound mail (relay bounce or tombstoned address)"
-                                            );
-                                            outcomes.push(RcptDeliveryOutcome::Discarded);
-                                        }
-                                        DeliveryPlan::Deliver { no_store: true, .. } => {
-                                            // Case 1: Permanent + Forwarding ON => concurrent direct no-store forward
-                                            // with spill-to-store fallback on any error/timeout
-                                            let fwd = forwarder.clone();
-                                            let st = store.clone();
-                                            let ev = events_tx.clone();
-                                            let raw_task = raw_arc.clone();
-                                            let sum_task = summary.clone();
-                                            let from_task = from_str.clone();
-                                            let fallback_owner = fallback_owner.clone();
-                                            no_store_tasks.spawn(async move {
-                                                let DeliveryPlan::Deliver {
-                                                    routed_local_part,
-                                                    owner_id,
-                                                    is_permanent,
-                                                    forward_email_enabled,
-                                                    forward_email_target,
-                                                    forward_webhook_enabled,
-                                                    forward_webhook_target,
-                                                    ..
-                                                } = plan
-                                                else {
-                                                    return RcptDeliveryOutcome::TempFailure;
-                                                };
-
-                                                let fwd_owner = owner_id
-                                                    .clone()
-                                                    .unwrap_or_else(|| fallback_owner.clone());
-
-                                                let remaining = deadline
-                                                    .saturating_duration_since(Instant::now());
-                                                let outcome = if remaining.is_zero() {
-                                                    crate::forward::ForwardOutcome {
-                                                        all_succeeded: false,
-                                                        error: Some(
-                                                            "Forwarding deadline exceeded; saved to inbox"
-                                                                .to_string(),
-                                                        ),
-                                                    }
-                                                } else {
-                                                    match timeout(
-                                                        remaining,
-                                                        fwd.deliver(
-                                                            &st,
-                                                            now,
-                                                            fwd_owner.as_str(),
-                                                            &raw_rcpt,
-                                                            &from_task,
-                                                            is_permanent,
-                                                            true,
-                                                            forward_email_enabled,
-                                                            forward_email_target.as_deref(),
-                                                            forward_webhook_enabled,
-                                                            forward_webhook_target.as_deref(),
-                                                            Arc::clone(&raw_task),
-                                                        ),
-                                                    )
-                                                    .await
-                                                    {
-                                                        Ok(o) => o,
-                                                        Err(_) => crate::forward::ForwardOutcome {
-                                                            all_succeeded: false,
-                                                            error: Some(
-                                                                "Forwarding timed out; saved to inbox"
-                                                                    .to_string(),
-                                                            ),
-                                                        },
-                                                    }
-                                                };
-
-                                                if outcome.all_succeeded {
-                                                    let st_rec = st.clone();
-                                                    let lp_rec = routed_local_part.clone();
-                                                    let _ = tokio::task::spawn_blocking(move || {
-                                                        st_rec.record_forward_outcome(
-                                                            &lp_rec, now, None,
-                                                        );
-                                                    })
-                                                    .await;
-                                                    tracing::info!(
-                                                        peer = %peer_ip,
-                                                        local_part = %routed_local_part,
-                                                        bytes = byte_len,
-                                                        tls = is_tls,
-                                                        "Direct-forwarded permanent mail (no-store)"
-                                                    );
-                                                    let _ = ev.send(MailEvent {
-                                                        kind: MailEventKind::Forwarded,
-                                                        local_part: routed_local_part,
-                                                        owner_id,
-                                                    });
-                                                    RcptDeliveryOutcome::Delivered
-                                                } else {
-                                                    // Spill-to-store fallback so mail is never lost!
-                                                    let st_spill = st.clone();
-                                                    let lp_spill = routed_local_part.clone();
-                                                    let from_spill = from_task;
-                                                    let rcpt_spill = raw_rcpt;
-                                                    let raw_spill = raw_task;
-                                                    let sum_spill = sum_task;
-                                                    let err_spill = outcome.error.clone();
-
-                                                    match tokio::task::spawn_blocking(move || {
-                                                        let res = st_spill.ingest_parsed_message(
-                                                            &lp_spill,
-                                                            &from_spill,
-                                                            &rcpt_spill,
-                                                            &raw_spill,
-                                                            &sum_spill,
-                                                            now,
-                                                        );
-                                                        if !matches!(res, Err(StoreError::Tombstoned)) {
-                                                            st_spill.record_forward_outcome(
-                                                                &lp_spill,
-                                                                now,
-                                                                err_spill.as_deref(),
-                                                            );
-                                                        }
-                                                        res
-                                                    })
-                                                    .await
-                                                    {
-                                                        Ok(Ok((msg_id, stored_owner))) => {
-                                                            tracing::warn!(
-                                                                peer = %peer_ip,
-                                                                local_part = %routed_local_part,
-                                                                msg_id = %msg_id,
-                                                                error = ?outcome.error,
-                                                                "Direct forward failed; spilled to permanent inbox"
-                                                            );
-                                                            let _ = ev.send(MailEvent {
-                                                                kind: MailEventKind::Mail,
-                                                                local_part: routed_local_part,
-                                                                owner_id: stored_owner,
-                                                            });
-                                                            RcptDeliveryOutcome::Delivered
-                                                        }
-                                                        Ok(Err(StoreError::Tombstoned)) => {
-                                                            tracing::info!(
-                                                                peer = %peer_ip,
-                                                                local_part = %routed_local_part,
-                                                                "Discarded spilled mail for tombstoned address"
-                                                            );
-                                                            RcptDeliveryOutcome::Discarded
-                                                        }
-                                                        Ok(Err(StoreError::StorageFull)) => {
-                                                            RcptDeliveryOutcome::StorageFull
-                                                        }
-                                                        _ => RcptDeliveryOutcome::TempFailure,
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        other => store_plans.push((raw_rcpt, other)),
-                                    }
-                                }
-
-                                // Process stored deliveries (Case 2 temp locked + forward & Case 3 normal store)
-                                for (raw_rcpt, plan) in store_plans {
-                                    if let DeliveryPlan::Deliver {
-                                        routed_local_part,
-                                        owner_id,
-                                        is_permanent,
-                                        forward_email_enabled,
-                                        forward_email_target,
-                                        forward_webhook_enabled,
-                                        forward_webhook_target,
-                                        ..
-                                    } = plan
-                                    {
-                                        let st_store = store.clone();
-                                        let lp_store = routed_local_part.clone();
-                                        let from_store = from_str.clone();
-                                        let rcpt_store = raw_rcpt.clone();
-                                        let raw_store = raw_arc.clone();
-                                        let sum_store = summary.clone();
-
-                                        match tokio::task::spawn_blocking(move || {
-                                            st_store.ingest_parsed_message(
-                                                &lp_store,
-                                                &from_store,
-                                                &rcpt_store,
-                                                &raw_store,
-                                                &sum_store,
-                                                now,
-                                            )
-                                        })
-                                        .await
-                                        {
-                                            Ok(Ok((msg_id, stored_owner))) => {
-                                                tracing::info!(
-                                                    peer = %peer_ip,
-                                                    local_part = %routed_local_part,
-                                                    msg_id = %msg_id,
-                                                    bytes = byte_len,
-                                                    tls = is_tls,
-                                                    "Accepted inbound mail"
-                                                );
-                                                let _ = events_tx.send(MailEvent {
-                                                    kind: MailEventKind::Mail,
-                                                    local_part: routed_local_part.clone(),
-                                                    owner_id: stored_owner.clone(),
-                                                });
-
-                                                // Case 2: Spawn bounded background forward for temporary locked address
-                                                if forward_email_enabled || forward_webhook_enabled
-                                                {
-                                                    if let Some(_slot) =
-                                                        forwarder.try_reserve_bg_slot()
-                                                    {
-                                                        let fwd_bg = forwarder.clone();
-                                                        let st_bg = store.clone();
-                                                        let raw_bg = raw_arc.clone();
-                                                        let from_bg = from_str.clone();
-                                                        let rcpt_bg = raw_rcpt.clone();
-                                                        let lp_bg = routed_local_part;
-                                                        let owner_bg = owner_id
-                                                            .or(stored_owner)
-                                                            .unwrap_or_else(|| {
-                                                                fallback_owner.clone()
-                                                            });
-                                                        tokio::spawn(async move {
-                                                            let _slot = _slot;
-                                                            let bg_now = Store::now_secs();
-                                                            let outcome = fwd_bg
-                                                                .deliver(
-                                                                    &st_bg,
-                                                                    bg_now,
-                                                                    owner_bg.as_str(),
-                                                                    &rcpt_bg,
-                                                                    &from_bg,
-                                                                    is_permanent,
-                                                                    false,
-                                                                    forward_email_enabled,
-                                                                    forward_email_target.as_deref(),
-                                                                    forward_webhook_enabled,
-                                                                    forward_webhook_target
-                                                                        .as_deref(),
-                                                                    raw_bg,
-                                                                )
-                                                                .await;
-                                                            let _ = tokio::task::spawn_blocking(
-                                                                move || {
-                                                                    st_bg.record_forward_outcome(
-                                                                        &lp_bg,
-                                                                        Store::now_secs(),
-                                                                        outcome.error.as_deref(),
-                                                                    );
-                                                                },
-                                                            )
-                                                            .await;
-                                                        });
-                                                    } else {
-                                                        tracing::warn!(
-                                                            local_part = %routed_local_part,
-                                                            "Background forward queue busy; skipping forward (message saved to inbox)"
-                                                        );
-                                                        let st_bg = store.clone();
-                                                        let lp_busy = routed_local_part.clone();
-                                                        tokio::spawn(async move {
-                                                            let _ = tokio::task::spawn_blocking(move || {
-                                                                st_bg.record_forward_outcome(
-                                                                    &lp_busy,
-                                                                    Store::now_secs(),
-                                                                    Some("Background forward queue busy; message saved to inbox"),
-                                                                );
-                                                            }).await;
-                                                        });
-                                                    }
-                                                }
-                                                outcomes.push(RcptDeliveryOutcome::Delivered);
-                                            }
-                                            Ok(Err(StoreError::Tombstoned)) => {
-                                                tracing::info!(
-                                                    peer = %peer_ip,
-                                                    local_part = %routed_local_part,
-                                                    "Discarded mail for tombstoned address"
-                                                );
-                                                outcomes.push(RcptDeliveryOutcome::Discarded);
-                                            }
-                                            Ok(Err(StoreError::StorageFull)) => {
-                                                outcomes.push(RcptDeliveryOutcome::StorageFull);
-                                            }
-                                            _ => {
-                                                outcomes.push(RcptDeliveryOutcome::TempFailure);
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Wait for all concurrent no-store forward tasks
-                                while let Some(joined) = no_store_tasks.join_next().await {
-                                    match joined {
-                                        Ok(outcome) => outcomes.push(outcome),
-                                        Err(_) => outcomes.push(RcptDeliveryOutcome::TempFailure),
-                                    }
-                                }
-
-                                let (reply, partial_failure) = select_data_reply(&outcomes);
-                                if partial_failure {
-                                    tracing::warn!(
-                                        peer = %peer_ip,
-                                        outcomes = ?outcomes,
-                                        "Partial delivery failure across recipients; returning 250 to avoid duplicate retries"
-                                    );
-                                }
-                                reply
-                            }
-                            _ => "451 4.3.0 Temporary local storage failure",
-                        };
-
-                        if write_line(reader.get_mut(), reply).await.is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Ok(DataReadResult::TooLarge)) => {
-                        tracker
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_msg(peer.ip());
-                        let _ = write_line(
-                            reader.get_mut(),
-                            "552 5.3.4 Message size exceeds fixed maximum",
-                        )
-                        .await;
-                        return;
-                    }
-                    Ok(Ok(DataReadResult::Busy)) => {
-                        let _ =
-                            write_line(reader.get_mut(), "451 4.3.0 Server busy, try again later")
-                                .await;
-                        return;
-                    }
-                    Ok(Err(_)) | Err(_) => return,
-                }
-            }
-            "RSET" => {
-                mail_from = None;
-                rcpt_to.clear();
-                rcpt_seen.clear();
-                let _ = write_line(reader.get_mut(), "250 2.0.0 Ok").await;
-            }
-            "NOOP" => {
-                let _ = write_line(reader.get_mut(), "250 2.0.0 Ok").await;
-            }
-            "VRFY" => {
-                let _ = write_line(
-                    reader.get_mut(),
-                    "252 2.0.0 Cannot VRFY user, but will accept message",
-                )
-                .await;
-            }
-            "EXPN" | "HELP" | "AUTH" | "BDAT" | "ETRN" | "TURN" => {
-                let _ = write_line(reader.get_mut(), "502 5.5.1 Command not implemented").await;
-            }
-            "QUIT" => {
-                let _ = write_line(reader.get_mut(), "221 2.0.0 Bye").await;
-                return;
-            }
-            _ => {
-                let _ = write_line(reader.get_mut(), "500 5.5.2 Command not recognized").await;
-            }
-        }
-    }
+    let session = Session {
+        peer,
+        config,
+        store,
+        tls,
+        tracker,
+        events_tx,
+        forwarder,
+        data_byte_budget,
+        is_tls: false,
+        greeted: false,
+        mail_from: None,
+        rcpt_to: Vec::new(),
+        rcpt_seen: HashSet::new(),
+    };
+    let reader = TokioBufReader::new(SmtpStream::Plain(stream));
+    session.run(reader).await;
 }
 
 enum ReadLineStatus {
