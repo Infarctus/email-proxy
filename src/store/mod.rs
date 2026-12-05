@@ -50,12 +50,6 @@ type LockStateRow = (
     i64,            // is_permanent
     Option<String>, // lock_password_hash (AUTH_MODE=none password locks)
 );
-type RawAccessRow = (
-    Option<String>, // address owner_id
-    Option<i64>,    // address locked_until
-    i64,            // address is_permanent
-    Option<String>, // address lock_password_hash (AUTH_MODE=none password locks)
-);
 type AttachmentAccessRow = (
     String,         // address local_part
     Option<String>, // address owner_id
@@ -586,38 +580,31 @@ impl Store {
         &self,
         msg_id: &str,
         password: Option<&str>,
-        live_at: Option<i64>,
+        now: i64,
+        require_live: bool,
     ) -> Result<Option<String>, StoreError> {
         let hash: Option<String> = {
             let conn = self.lock_conn();
-            match live_at {
-                Some(now) => conn
-                    .query_row(
-                        "SELECT a.lock_password_hash
-                         FROM messages m
-                         JOIN addresses a ON a.id = m.address_id
-                         WHERE m.id = ?1 AND m.expires_at > ?2
-                           AND a.is_permanent = 0
-                           AND a.lock_password_hash IS NOT NULL",
-                        params![msg_id, now],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten(),
-                None => conn
-                    .query_row(
-                        "SELECT a.lock_password_hash
-                         FROM messages m
-                         JOIN addresses a ON a.id = m.address_id
-                         WHERE m.id = ?1
-                           AND a.is_permanent = 0
-                           AND a.lock_password_hash IS NOT NULL",
-                        params![msg_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten(),
-            }
+            let sql = if require_live {
+                "SELECT a.lock_password_hash
+                 FROM messages m
+                 JOIN addresses a ON a.id = m.address_id
+                 WHERE m.id = ?1 AND m.expires_at > ?2
+                   AND a.is_permanent = 0
+                   AND a.lock_password_hash IS NOT NULL
+                   AND (a.locked_until IS NULL OR a.locked_until > ?2)"
+            } else {
+                "SELECT a.lock_password_hash
+                 FROM messages m
+                 JOIN addresses a ON a.id = m.address_id
+                 WHERE m.id = ?1
+                   AND a.is_permanent = 0
+                   AND a.lock_password_hash IS NOT NULL
+                   AND (a.locked_until IS NULL OR a.locked_until > ?2)"
+            };
+            conn.query_row(sql, params![msg_id, now], |r| r.get(0))
+                .optional()?
+                .flatten()
         };
         if let Some(h) = hash {
             self.check_password_gate(&h, password)?;

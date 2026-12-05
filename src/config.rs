@@ -438,7 +438,7 @@ impl Config {
         // No relay is configured when email forwarding is turned off, so a
         // stray relay block cannot re-enable it.
         let smtp_relay = if enable_email_forwarding {
-            Self::relay(env, file.relay.as_ref(), &mail_domain)
+            Self::relay(env, file.relay.as_ref(), &mail_domain)?
         } else {
             None
         };
@@ -458,17 +458,17 @@ impl Config {
             internal_auth_token,
             auth,
             unread_ttl_secs: pick(
-                env.i64("UNREAD_TTL_SECS"),
+                env.i64("UNREAD_TTL_SECS")?,
                 file_secs("retention.unread", file.retention.unread.as_ref())?,
                 || 24 * 3600,
             ),
             read_ttl_secs: pick(
-                env.i64("READ_TTL_SECS"),
+                env.i64("READ_TTL_SECS")?,
                 file_secs("retention.read", file.retention.read.as_ref())?,
                 || 4 * 3600,
             ),
             permanent_unread_ttl_secs: pick(
-                env.i64("PERMANENT_UNREAD_TTL_SECS"),
+                env.i64("PERMANENT_UNREAD_TTL_SECS")?,
                 file_secs(
                     "retention.permanent_unread",
                     file.retention.permanent_unread.as_ref(),
@@ -476,7 +476,7 @@ impl Config {
                 || 7 * 24 * 3600,
             ),
             permanent_read_ttl_secs: pick(
-                env.i64("PERMANENT_READ_TTL_SECS"),
+                env.i64("PERMANENT_READ_TTL_SECS")?,
                 file_secs(
                     "retention.permanent_read",
                     file.retention.permanent_read.as_ref(),
@@ -484,7 +484,7 @@ impl Config {
                 || 24 * 3600,
             ),
             lock_duration_secs: pick(
-                env.i64("LOCK_DURATION_SECS"),
+                env.i64("LOCK_DURATION_SECS")?,
                 file_secs(
                     "retention.lock_duration",
                     file.retention.lock_duration.as_ref(),
@@ -492,7 +492,7 @@ impl Config {
                 || 7 * 24 * 3600,
             ),
             max_lock_horizon_secs: pick(
-                env.i64("MAX_LOCK_HORIZON_SECS"),
+                env.i64("MAX_LOCK_HORIZON_SECS")?,
                 file_secs(
                     "retention.max_lock_horizon",
                     file.retention.max_lock_horizon.as_ref(),
@@ -500,7 +500,7 @@ impl Config {
                 || 7 * 24 * 3600,
             ),
             idle_unlocked_ttl_secs: pick(
-                env.i64("IDLE_UNLOCKED_TTL_SECS"),
+                env.i64("IDLE_UNLOCKED_TTL_SECS")?,
                 file_secs(
                     "retention.idle_unlocked",
                     file.retention.idle_unlocked.as_ref(),
@@ -508,12 +508,12 @@ impl Config {
                 || 24 * 3600,
             ),
             tombstone_ttl_secs: pick(
-                env.i64("TOMBSTONE_TTL_SECS"),
+                env.i64("TOMBSTONE_TTL_SECS")?,
                 file_secs("retention.tombstone", file.retention.tombstone.as_ref())?,
                 || 90 * 24 * 3600,
             ),
             max_message_bytes: pick(
-                env.usize("MAX_MESSAGE_BYTES"),
+                env.usize("MAX_MESSAGE_BYTES")?,
                 file_bytes_usize(
                     "limits.max_message_bytes",
                     file.limits.max_message_bytes.as_ref(),
@@ -521,12 +521,12 @@ impl Config {
                 || 15 * 1024 * 1024,
             ),
             max_recipients: pick(
-                env.usize("MAX_RECIPIENTS"),
+                env.usize("MAX_RECIPIENTS")?,
                 file.limits.max_recipients,
                 || 20,
             ),
             max_total_bytes: pick(
-                env.u64("MAX_TOTAL_BYTES"),
+                env.u64("MAX_TOTAL_BYTES")?,
                 file_bytes(
                     "limits.max_total_bytes",
                     file.limits.max_total_bytes.as_ref(),
@@ -534,7 +534,7 @@ impl Config {
                 || 1024 * 1024 * 1024,
             ),
             max_unclaimed_bytes: pick(
-                env.u64("MAX_UNCLAIMED_BYTES"),
+                env.u64("MAX_UNCLAIMED_BYTES")?,
                 file_bytes(
                     "limits.max_unclaimed_bytes",
                     file.limits.max_unclaimed_bytes.as_ref(),
@@ -542,17 +542,17 @@ impl Config {
                 || 256 * 1024 * 1024,
             ),
             max_unclaimed_messages: pick(
-                env.usize("MAX_UNCLAIMED_MESSAGES"),
+                env.usize("MAX_UNCLAIMED_MESSAGES")?,
                 file.limits.max_unclaimed_messages,
                 || 500,
             ),
             max_messages_per_address: pick(
-                env.usize("MAX_MESSAGES_PER_ADDRESS"),
+                env.usize("MAX_MESSAGES_PER_ADDRESS")?,
                 file.limits.max_messages_per_address,
                 || 100,
             ),
             max_bytes_per_address: pick(
-                env.u64("MAX_BYTES_PER_ADDRESS"),
+                env.u64("MAX_BYTES_PER_ADDRESS")?,
                 file_bytes(
                     "limits.max_bytes_per_address",
                     file.limits.max_bytes_per_address.as_ref(),
@@ -560,27 +560,27 @@ impl Config {
                 || 64 * 1024 * 1024,
             ),
             max_locks_per_user: pick(
-                env.usize("MAX_LOCKS_PER_USER"),
+                env.usize("MAX_LOCKS_PER_USER")?,
                 file.limits.max_locks_per_user,
                 || 50,
             ),
             max_permanent_per_user: pick(
-                env.usize("MAX_PERMANENT_PER_USER"),
+                env.usize("MAX_PERMANENT_PER_USER")?,
                 file.limits.max_permanent_per_user,
                 || 5,
             ),
             max_conns_per_ip: pick(
-                env.usize("MAX_CONNS_PER_IP"),
+                env.usize("MAX_CONNS_PER_IP")?,
                 file.limits.max_conns_per_ip,
                 || 10,
             ),
             max_smtp_conns_global: pick(
-                env.usize("MAX_SMTP_CONNS_GLOBAL"),
+                env.usize("MAX_SMTP_CONNS_GLOBAL")?,
                 file.limits.max_smtp_conns_global,
                 || 64,
             ),
             max_smtp_inflight_bytes: pick(
-                env.usize("MAX_SMTP_INFLIGHT_BYTES"),
+                env.usize("MAX_SMTP_INFLIGHT_BYTES")?,
                 file_bytes_usize(
                     "limits.max_smtp_inflight_bytes",
                     file.limits.max_smtp_inflight_bytes.as_ref(),
@@ -588,22 +588,22 @@ impl Config {
                 || 64 * 1024 * 1024,
             ),
             max_msgs_per_ip_per_min: pick(
-                env.usize("MAX_MSGS_PER_IP_PER_MIN"),
+                env.usize("MAX_MSGS_PER_IP_PER_MIN")?,
                 file.limits.max_msgs_per_ip_per_min,
                 || 30,
             ),
             max_sse_per_user: pick(
-                env.usize("MAX_SSE_PER_USER"),
+                env.usize("MAX_SSE_PER_USER")?,
                 file.limits.max_sse_per_user,
                 || 8,
             ),
             max_password_concurrency: pick(
-                env.usize("MAX_PASSWORD_CONCURRENCY"),
+                env.usize("MAX_PASSWORD_CONCURRENCY")?,
                 file.limits.max_password_concurrency,
                 || 4,
             ),
             max_forward_bytes: pick(
-                env.usize("MAX_FORWARD_BYTES"),
+                env.usize("MAX_FORWARD_BYTES")?,
                 file_bytes_usize(
                     "forwarding.max_forward_bytes",
                     file.forwarding.max_forward_bytes.as_ref(),
@@ -611,7 +611,7 @@ impl Config {
                 || 5 * 1024 * 1024,
             ),
             max_forward_inflight_bytes: pick(
-                env.usize("MAX_FORWARD_INFLIGHT_BYTES"),
+                env.usize("MAX_FORWARD_INFLIGHT_BYTES")?,
                 file_bytes_usize(
                     "forwarding.max_forward_inflight_bytes",
                     file.forwarding.max_forward_inflight_bytes.as_ref(),
@@ -621,7 +621,7 @@ impl Config {
             enable_email_forwarding,
             enable_discord_forwarding,
             verify_token_ttl_secs: pick(
-                env.i64("VERIFY_TOKEN_TTL_SECS"),
+                env.i64("VERIFY_TOKEN_TTL_SECS")?,
                 file_secs(
                     "forwarding.verify_token_ttl",
                     file.forwarding.verify_token_ttl.as_ref(),
@@ -629,12 +629,12 @@ impl Config {
                 || 24 * 3600,
             ),
             max_verify_emails_per_user_per_day: pick(
-                env.usize("MAX_VERIFY_EMAILS_PER_DAY"),
+                env.usize("MAX_VERIFY_EMAILS_PER_DAY")?,
                 file.forwarding.max_verify_emails_per_day,
                 || 10,
             ),
             max_relay_emails_per_user_per_day: pick(
-                env.usize("MAX_RELAY_EMAILS_PER_DAY"),
+                env.usize("MAX_RELAY_EMAILS_PER_DAY")?,
                 file.forwarding.max_relay_emails_per_day,
                 || 100,
             ),
@@ -646,16 +646,18 @@ impl Config {
         env: &Env<'_>,
         file: Option<&config_file::RelaySection>,
         mail_domain: &str,
-    ) -> Option<SmtpRelayConfig> {
-        let host = resolve_optional(
+    ) -> Result<Option<SmtpRelayConfig>, ConfigError> {
+        let Some(host) = resolve_optional(
             env_optional(env, "SMTP_RELAY_HOST", str::to_string),
             file.and_then(|relay| relay.host.as_deref())
                 .map(str::trim)
                 .filter(|host| !host.is_empty())
                 .map(str::to_string),
-        )?;
+        ) else {
+            return Ok(None);
+        };
         let port = pick(
-            env.u16("SMTP_RELAY_PORT"),
+            env.u16("SMTP_RELAY_PORT")?,
             file.and_then(|relay| relay.port),
             || 587,
         );
@@ -690,14 +692,14 @@ impl Config {
                 }
             },
         );
-        Some(SmtpRelayConfig {
+        Ok(Some(SmtpRelayConfig {
             host,
             port,
             username,
             password,
             from,
             tls_mode,
-        })
+        }))
     }
 
     pub fn default_relay_from(&self) -> String {
@@ -906,21 +908,41 @@ impl<'a> Env<'a> {
         self.trimmed(key).filter(|value| !value.is_empty())
     }
 
-    /// Unparsable numbers fall back to the default, as they always have.
-    fn i64(&self, key: &str) -> Option<i64> {
-        self.raw(key).and_then(|value| value.parse().ok())
+    /// Strict integer parsing: an unset or blank variable defers to the file/default,
+    /// while a non-empty unparseable value (e.g. `15MiB` or `24h` in a numeric env var)
+    /// fails startup loudly instead of silently falling back.
+    fn parse_int<T: std::str::FromStr>(&self, key: &str) -> Result<Option<T>, ConfigError> {
+        let Some(raw) = self.raw(key) else {
+            return Ok(None);
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        value
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| ConfigError::Invalid {
+                message: format!(
+                    "invalid {key} '{value}': expected an integer (use the TOML config file for unit suffixes like 24h or 15MiB)"
+                ),
+            })
     }
 
-    fn u64(&self, key: &str) -> Option<u64> {
-        self.raw(key).and_then(|value| value.parse().ok())
+    fn i64(&self, key: &str) -> Result<Option<i64>, ConfigError> {
+        self.parse_int(key)
     }
 
-    fn u16(&self, key: &str) -> Option<u16> {
-        self.raw(key).and_then(|value| value.parse().ok())
+    fn u64(&self, key: &str) -> Result<Option<u64>, ConfigError> {
+        self.parse_int(key)
     }
 
-    fn usize(&self, key: &str) -> Option<usize> {
-        self.raw(key).and_then(|value| value.parse().ok())
+    fn u16(&self, key: &str) -> Result<Option<u16>, ConfigError> {
+        self.parse_int(key)
+    }
+
+    fn usize(&self, key: &str) -> Result<Option<usize>, ConfigError> {
+        self.parse_int(key)
     }
 
     /// Strict flag: like main's `env_bool_default`, an unrecognised value is

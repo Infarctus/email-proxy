@@ -13,6 +13,11 @@
 # Generate a password hash with: caddy hash-password --plaintext 'your-password'
 # Each Basic Auth username becomes an isolated email-proxy user via {http.auth.user.id}.
 inbox.example.org {
+    # Keep Prometheus metrics loopback-only; never expose operational counters externally.
+    handle /metrics {
+        respond 404
+    }
+
     # Public email-forwarding confirmation / permanent-refusal page (no auth).
     handle /forward/verify {
         reverse_proxy 127.0.0.1:18025 {
@@ -55,6 +60,10 @@ inbox.example.org {
 # `request_header`).
 #
 # inbox.example.org {
+#     handle /metrics {
+#         respond 404
+#     }
+#
 #     handle /forward/verify {
 #         reverse_proxy email-proxy:18025 {
 #             header_up -Remote-User

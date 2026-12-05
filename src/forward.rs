@@ -684,13 +684,22 @@ impl Forwarder {
             return Err("SMTP relay is not configured (set SMTP_RELAY_HOST)".to_string());
         };
 
-        let email = build_forwarded_email(
-            relay_from,
-            dest_email,
-            envelope_to,
-            parts,
-            &self.config.mail_domain,
-        )?;
+        let relay_from = relay_from.clone();
+        let dest_owned = dest_email.to_string();
+        let env_to_owned = envelope_to.to_string();
+        let parts_owned = parts.clone();
+        let mail_domain = self.config.mail_domain.clone();
+        let email = tokio::task::spawn_blocking(move || {
+            build_forwarded_email(
+                &relay_from,
+                &dest_owned,
+                &env_to_owned,
+                &parts_owned,
+                &mail_domain,
+            )
+        })
+        .await
+        .map_err(|_| "Failed to build forwarded email".to_string())??;
 
         tokio::time::timeout(SINGLE_FORWARD_TIMEOUT, transport.send(email))
             .await

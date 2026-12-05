@@ -90,16 +90,18 @@ $EDITOR email-proxy.toml
 
 `GET /healthz` is unauthenticated. It returns `200 ok` when both the SMTP
 listener is alive and the SQLite database responds to a `SELECT 1` probe, or
-`503` with `smtp down` / `db error` otherwise. It is suitable for container
-liveness/readiness checks.
+`503` with `smtp down` / `db error` otherwise. You can also invoke
+`email-proxy --healthcheck` directly (used by the built-in Docker `HEALTHCHECK`
+with no `curl` dependency).
 
 `GET /metrics` exposes operational counters and gauges in the Prometheus text
 exposition format (`email_proxy_` prefix). It is protected by the same
 authentication boundary as the rest of the HTTP API (including
-`INTERNAL_AUTH_TOKEN` in `AUTH_MODE=header`), so it is never accidentally
-public. Exported series cover SMTP connections and message outcomes, forwarding
-attempts/successes/failures per channel, spill-to-store fallbacks, active SSE
-streams, live storage message/byte totals, and `smtp_up`.
+`INTERNAL_AUTH_TOKEN` in `AUTH_MODE=header`), and the reverse-proxy templates
+in `deploy/` block `/metrics` externally so only local/loopback scrapers can
+read operational metrics. Exported series cover SMTP connections and message
+outcomes, forwarding attempts/successes/failures per channel, spill-to-store
+fallbacks, active SSE streams, live storage message/byte totals, and `smtp_up`.
 
 ## The auth contract
 

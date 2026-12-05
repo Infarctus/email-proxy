@@ -13,13 +13,15 @@ mod tests_http_config;
 #[cfg(test)]
 mod tests_observability;
 
+use std::io::{Read, Write};
+use std::net::TcpStream as StdTcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{AuthMode, Config};
@@ -31,6 +33,10 @@ use crate::store::Store;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
+        std::process::exit(run_healthcheck());
+    }
+
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Configuration is resolved before the logger starts so that `server.log`
@@ -109,7 +115,7 @@ async fn main() {
                         tokio::task::spawn_blocking(move || load_tls_acceptor(&cert, &key)).await;
                     match res {
                         Ok(Ok(acceptor)) => {
-                            *tls_ref.write().unwrap() = Some(acceptor);
+                            *tls_ref.write().unwrap_or_else(|e| e.into_inner()) = Some(acceptor);
                             tracing::info!("Reloaded SMTP STARTTLS certificate on SIGHUP");
                         }
                         Ok(Err(e)) => {
@@ -170,7 +176,7 @@ async fn main() {
         bind = %config.smtp_bind,
         domain = %config.mail_domain,
         hostname = %config.smtp_hostname,
-        starttls = tls.read().unwrap().is_some(),
+        starttls = tls.read().unwrap_or_else(|e| e.into_inner()).is_some(),
         email_forwarding = config.enable_email_forwarding,
         discord_forwarding = config.enable_discord_forwarding,
         relay = forwarder.is_relay_configured(),
@@ -184,8 +190,10 @@ async fn main() {
 
     let (events_tx, _) = broadcast::channel::<MailEvent>(128);
     let smtp_alive = Arc::new(AtomicBool::new(true));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let smtp_alive_task = smtp_alive.clone();
+    let smtp_shutdown_rx = shutdown_rx.clone();
     let smtp_task = tokio::spawn({
         let cfg = config.clone();
         let st = store.clone();
@@ -194,7 +202,17 @@ async fn main() {
         let fwd = forwarder.clone();
         let m = metrics.clone();
         async move {
-            let res = smtp::serve_with_metrics(smtp_listener, cfg, st, tls_ref, ev, fwd, m).await;
+            let res = smtp::serve_with_shutdown(
+                smtp_listener,
+                cfg,
+                st,
+                tls_ref,
+                ev,
+                fwd,
+                m,
+                smtp_shutdown_rx,
+            )
+            .await;
             smtp_alive_task.store(false, Ordering::Relaxed);
             res
         }
@@ -209,20 +227,98 @@ async fn main() {
         metrics,
     ));
 
-    let http_server = axum::serve(http_listener, app).with_graceful_shutdown(shutdown_signal());
+    let mut http_shutdown_rx = shutdown_rx.clone();
+    let http_server = axum::serve(http_listener, app).with_graceful_shutdown(async move {
+        let _ = http_shutdown_rx.wait_for(|v| *v).await;
+    });
+    let mut http_task = tokio::spawn(async move { http_server.await });
 
+    tokio::pin!(smtp_task);
     tokio::select! {
-        res = http_server => {
-            if let Err(e) = res {
-                tracing::error!(error = %e, "HTTP server exited with error");
+        _ = shutdown_signal() => {
+            tracing::info!("Shutdown signal received; draining HTTP and SMTP servers");
+            let _ = shutdown_tx.send(true);
+            let (http_res, smtp_res) = tokio::join!(&mut http_task, &mut smtp_task);
+            if let Ok(Err(e)) = http_res {
+                tracing::error!(error = %e, "HTTP server exited with error during shutdown");
+            }
+            if let Ok(Err(e)) = smtp_res {
+                tracing::error!(error = %e, "SMTP server exited with error during shutdown");
             }
         }
-        res = smtp_task => {
+        res = &mut http_task => {
+            let _ = shutdown_tx.send(true);
+            match res {
+                Ok(Err(e)) => tracing::error!(error = %e, "HTTP server exited with error"),
+                Err(e) => tracing::error!(error = %e, "HTTP server task failed"),
+                Ok(Ok(())) => {}
+            }
+            let _ = smtp_task.await;
+        }
+        res = &mut smtp_task => {
             tracing::error!(result = ?res, "SMTP server task exited unexpectedly");
+            let _ = shutdown_tx.send(true);
+            let _ = http_task.await;
         }
     }
 
     tracing::info!("Shutdown complete");
+}
+
+/// Built-in zero-dependency health probe for container `HEALTHCHECK` (`email-proxy --healthcheck`).
+fn run_healthcheck() -> i32 {
+    let config = match Config::load_from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("healthcheck config error: {e}");
+            return 1;
+        }
+    };
+    let target = healthcheck_target(&config.http_bind);
+    let timeout = Duration::from_secs(3);
+    let mut stream = match StdTcpStream::connect(&target) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("healthcheck connect to {target} failed: {e}");
+            return 1;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if let Err(e) =
+        stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    {
+        eprintln!("healthcheck write failed: {e}");
+        return 1;
+    }
+    let mut buf = [0u8; 256];
+    let n = match stream.read(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("healthcheck read failed: {e}");
+            return 1;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+        0
+    } else {
+        eprintln!(
+            "healthcheck unhealthy: {}",
+            head.lines().next().unwrap_or("(empty response)")
+        );
+        1
+    }
+}
+
+fn healthcheck_target(http_bind: &str) -> String {
+    if let Some(port) = http_bind.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = http_bind.strip_prefix("[::]:") {
+        format!("[::1]:{port}")
+    } else {
+        http_bind.to_string()
+    }
 }
 
 fn load_configured_tls(config: &Config) -> Option<tokio_rustls::TlsAcceptor> {

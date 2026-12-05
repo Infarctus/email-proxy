@@ -223,3 +223,227 @@ async fn metrics_requires_auth_and_reflects_smtp_and_storage() {
         );
     }
 }
+
+#[test]
+fn expired_password_locked_messages_are_rejected_and_purged_before_sweep() {
+    let dir = TempDir::new().unwrap();
+    let auth = AuthConfig {
+        mode: crate::config::AuthMode::None,
+        ..AuthConfig::default()
+    };
+    let cfg = test_config_with_auth(&dir, auth);
+    let store = Store::open(cfg.clone()).unwrap();
+    let t0 = 1_700_000_000;
+    let expired_at = t0 + cfg.lock_duration_secs + 1;
+
+    for (lp, op) in [
+        ("exp-read", "read"),
+        ("exp-raw", "raw"),
+        ("exp-ext", "extend"),
+        ("exp-del", "delete"),
+    ] {
+        store
+            .lock_address("anonymous", "Anonymous", lp, Some("s3cr3t"), t0)
+            .unwrap();
+        // Ingest shortly before the lock expires so the message itself is still
+        // live (`m.expires_at > expired_at`) while `a.locked_until <= expired_at`.
+        let (msg_id, _) = store
+            .ingest_message(
+                lp,
+                "sender@example.com",
+                &format!("{lp}@example.org"),
+                b"Subject: secret\r\n\r\nbody",
+                expired_at - 60,
+            )
+            .unwrap();
+        let blob = store.blob_path(&msg_id);
+        assert!(blob.exists());
+
+        // Before expiry, valid password succeeds; after expiry, every message op
+        // immediately returns NotFound and purges the lock/blob without waiting for sweep().
+        match op {
+            "read" => {
+                let err = store
+                    .read_message("anonymous", &msg_id, Some("s3cr3t"), expired_at)
+                    .unwrap_err();
+                assert!(matches!(err, crate::store::StoreError::NotFound), "{err:?}");
+            }
+            "raw" => {
+                let err = store
+                    .get_raw_message_encoded(
+                        "anonymous",
+                        &msg_id,
+                        false,
+                        Some("s3cr3t"),
+                        expired_at,
+                    )
+                    .unwrap_err();
+                assert!(matches!(err, crate::store::StoreError::NotFound), "{err:?}");
+            }
+            "extend" => {
+                let err = store
+                    .extend_message("anonymous", &msg_id, Some("s3cr3t"), expired_at)
+                    .unwrap_err();
+                assert!(matches!(err, crate::store::StoreError::NotFound), "{err:?}");
+            }
+            "delete" => {
+                let err = store
+                    .delete_message("anonymous", &msg_id, Some("s3cr3t"), expired_at)
+                    .unwrap_err();
+                assert!(matches!(err, crate::store::StoreError::NotFound), "{err:?}");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !blob.exists(),
+            "blob for expired password-locked message ({op}) must be unlinked immediately"
+        );
+    }
+}
+
+#[test]
+fn store_rejects_newer_schema_version_on_downgrade() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config_with_auth(&dir, AuthConfig::default());
+    let store = Store::open(cfg.clone()).unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+    conn.pragma_update(None, "user_version", 999i64).unwrap();
+    drop(conn);
+
+    let err = match Store::open(cfg) {
+        Ok(_) => panic!("downgrading against a newer schema must fail"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("v999") && err.to_string().contains("upgrade email-proxy"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn invalid_numeric_env_var_fails_loudly_while_blank_defers() {
+    let err = Config::load_from(|key| match key {
+        "CONFIG_FILE" => Some(String::new()),
+        "MAX_MESSAGE_BYTES" => Some("15MiB".to_string()),
+        _ => None,
+    })
+    .expect_err("unit suffix in numeric env var must fail startup");
+    assert!(
+        err.to_string().contains("MAX_MESSAGE_BYTES") && err.to_string().contains("15MiB"),
+        "unexpected error: {err}"
+    );
+
+    let ok = Config::load_from(|key| match key {
+        "CONFIG_FILE" => Some(String::new()),
+        "MAX_MESSAGE_BYTES" => Some("   ".to_string()),
+        _ => None,
+    })
+    .expect("blank numeric env var should defer to default");
+    assert_eq!(ok.max_message_bytes, 15 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn smtp_size_metric_received_header_and_graceful_shutdown() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config_with_auth(&dir, AuthConfig::default());
+    let store = Store::open(cfg.clone()).unwrap();
+    let metrics = Metrics::new();
+    let forwarder = Forwarder::with_metrics(cfg.clone(), metrics.clone());
+    let (events_tx, _) = broadcast::channel::<MailEvent>(16);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(smtp::serve_with_shutdown(
+        listener,
+        cfg.clone(),
+        store.clone(),
+        Arc::new(std::sync::RwLock::new(None)),
+        events_tx,
+        forwarder,
+        metrics.clone(),
+        shutdown_rx,
+    ));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("220 "));
+
+    w.write_all(b"EHLO test.local\r\n").await.unwrap();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        if line.starts_with("250 ") {
+            break;
+        }
+    }
+
+    // 1. Oversized declared SIZE= parameter must reject with 552 and increment too_large metric.
+    w.write_all(b"MAIL FROM:<big@sender.test> SIZE=999999999\r\n")
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("552 "), "expected 552, got {line}");
+
+    // 2. Normal delivery must prepend an RFC 5321 Received: header.
+    w.write_all(b"MAIL FROM:<alice@sender.test>\r\n")
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "));
+
+    w.write_all(b"RCPT TO:<trace@example.org>\r\n")
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "));
+
+    w.write_all(b"DATA\r\n").await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("354 "));
+
+    w.write_all(b"From: alice@sender.test\r\nSubject: Trace\r\n\r\nhello\r\n.\r\n")
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "));
+
+    w.write_all(b"QUIT\r\n").await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+
+    // 3. Shutdown signal cleanly terminates the SMTP listener.
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), srv)
+        .await
+        .expect("SMTP server should exit promptly on shutdown")
+        .unwrap()
+        .unwrap();
+
+    let rendered = metrics.render_prometheus(true, 1, 100);
+    assert!(
+        rendered.contains("email_proxy_smtp_messages_rejected_total{reason=\"too_large\"} 1\n"),
+        "{rendered}"
+    );
+
+    let (_, msgs) = store.get_inbox("u1", "trace", Store::now_secs()).unwrap();
+    assert_eq!(msgs.len(), 1);
+    let raw = store
+        .get_raw_message("u1", &msgs[0].id, None, Store::now_secs())
+        .unwrap();
+    let raw_str = String::from_utf8(raw).unwrap();
+    assert!(
+        raw_str.starts_with("Received: from [127.0.0.1] by mx.example.org with ESMTP; "),
+        "missing Received header: {raw_str}"
+    );
+}

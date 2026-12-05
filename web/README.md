@@ -35,7 +35,7 @@ rebuild and commit the artifacts together.
 
 | Module | Responsibility |
 | --- | --- |
-| `types.ts` | API DTOs mirrored from `src/store.rs`, `src/http.rs`, `src/mime.rs` (`Option<T>` → `T \| null`) |
+| `types.ts` | API DTOs mirrored from `src/store/`, `src/http.rs`, `src/mime.rs` (`Option<T>` → `T \| null`) |
 | `state.ts` | `AppState` + singleton (leaf) |
 | `dom.ts` | `mustEl()` strict / `el()` nullable lookups, `esc()` (leaf) |
 | `format.ts` | time/size/duration formatters (leaf) |

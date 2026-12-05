@@ -4,7 +4,7 @@ impl Store {
     pub(super) fn init_and_migrate(
         conn: &mut Connection,
         config: &Config,
-    ) -> Result<(), rusqlite::Error> {
+    ) -> Result<(), StoreError> {
         let user_version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let has_addresses: bool = conn
             .query_row(
@@ -15,8 +15,14 @@ impl Store {
             .optional()?
             .unwrap_or(false);
 
+        if has_addresses && user_version > SCHEMA_VERSION {
+            return Err(StoreError::Internal(format!(
+                "database schema version v{user_version} is newer than this binary supports (v{SCHEMA_VERSION}); upgrade email-proxy instead of downgrading"
+            )));
+        }
+
         if !has_addresses {
-            // Fresh DB: create v2 schema directly
+            // Fresh DB: create current schema directly
             let tx = conn.transaction()?;
             tx.execute_batch(
                 "

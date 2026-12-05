@@ -13,7 +13,7 @@ use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader, ReadBuf,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -93,6 +93,23 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
+/// Normalize peer IPs for per-client connection and message rate tracking:
+/// IPv4-mapped IPv6 addresses collapse to IPv4, and native IPv6 addresses
+/// normalize to their `/64` prefix so a sender cannot bypass limits across
+/// addresses in a single allocation.
+pub(crate) fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(mapped);
+            }
+            let prefix = u128::from(v6) & (!0u128 << 64);
+            IpAddr::V6(std::net::Ipv6Addr::from(prefix))
+        }
+    }
+}
+
 #[derive(Default)]
 struct RateTracker {
     active_conns: HashMap<IpAddr, usize>,
@@ -101,7 +118,8 @@ struct RateTracker {
 
 impl RateTracker {
     fn try_acquire_conn(&mut self, ip: IpAddr, max: usize) -> bool {
-        let count = self.active_conns.entry(ip).or_insert(0);
+        let key = rate_limit_key(ip);
+        let count = self.active_conns.entry(key).or_insert(0);
         if *count >= max {
             return false;
         }
@@ -110,9 +128,10 @@ impl RateTracker {
     }
 
     fn release_conn(&mut self, ip: IpAddr) {
-        if let Some(count) = self.active_conns.get_mut(&ip) {
+        let key = rate_limit_key(ip);
+        if let Some(count) = self.active_conns.get_mut(&key) {
             if *count <= 1 {
-                self.active_conns.remove(&ip);
+                self.active_conns.remove(&key);
             } else {
                 *count -= 1;
             }
@@ -123,15 +142,16 @@ impl RateTracker {
         if max_per_min == 0 {
             return false;
         }
+        let key = rate_limit_key(ip);
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(60);
-        if let Some(q) = self.msg_timestamps.get_mut(&ip) {
+        if let Some(q) = self.msg_timestamps.get_mut(&key) {
             while q.front().is_some_and(|t| *t < cutoff) {
                 q.pop_front();
             }
             let allowed = q.len() < max_per_min;
             if q.is_empty() {
-                self.msg_timestamps.remove(&ip);
+                self.msg_timestamps.remove(&key);
             }
             allowed
         } else {
@@ -140,9 +160,10 @@ impl RateTracker {
     }
 
     fn record_msg(&mut self, ip: IpAddr) {
+        let key = rate_limit_key(ip);
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(60);
-        let q = self.msg_timestamps.entry(ip).or_default();
+        let q = self.msg_timestamps.entry(key).or_default();
         while q.front().is_some_and(|t| *t < cutoff) {
             q.pop_front();
         }
@@ -241,6 +262,7 @@ pub async fn serve(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_metrics(
     listener: TcpListener,
@@ -251,14 +273,54 @@ pub async fn serve_with_metrics(
     forwarder: Forwarder,
     metrics: Metrics,
 ) -> std::io::Result<()> {
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    serve_with_shutdown(
+        listener,
+        config,
+        store,
+        tls,
+        events_tx,
+        forwarder,
+        metrics,
+        shutdown_rx,
+    )
+    .await
+}
+
+const SMTP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_shutdown(
+    listener: TcpListener,
+    config: Arc<Config>,
+    store: Store,
+    tls: SharedTls,
+    events_tx: broadcast::Sender<MailEvent>,
+    forwarder: Forwarder,
+    metrics: Metrics,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let tracker = Arc::new(Mutex::new(RateTracker::default()));
     let global_conns = Arc::new(Semaphore::new(config.max_smtp_conns_global));
     let data_byte_budget = Arc::new(Semaphore::new(
         (config.max_smtp_inflight_bytes / 1024).max(1024),
     ));
+    let mut active_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
-        let (stream, peer) = match listener.accept().await {
+        while active_tasks.try_join_next().is_some() {}
+
+        let accept_res = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+
+        let (stream, peer) = match accept_res {
             Ok(pair) => pair,
             Err(e)
                 if matches!(
@@ -315,7 +377,7 @@ pub async fn serve_with_metrics(
         let data_budget = data_byte_budget.clone();
         let conn_metrics = metrics.clone();
 
-        tokio::spawn(async move {
+        active_tasks.spawn(async move {
             let _guard = guard;
             handle_connection(
                 stream,
@@ -332,6 +394,26 @@ pub async fn serve_with_metrics(
             .await;
         });
     }
+
+    drop(listener);
+    if !active_tasks.is_empty() {
+        tracing::info!(
+            active = active_tasks.len(),
+            "SMTP listener stopped; draining active connections"
+        );
+        let drained = timeout(SMTP_SHUTDOWN_DRAIN_TIMEOUT, async {
+            while active_tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            tracing::warn!(
+                remaining = active_tasks.len(),
+                "SMTP shutdown drain timed out; aborting remaining connections"
+            );
+            active_tasks.abort_all();
+        }
+    }
+    Ok(())
 }
 
 struct Session {
@@ -511,7 +593,7 @@ impl Session {
         self.greeted = true;
         self.reset_envelope();
 
-        let has_tls = !self.is_tls && self.tls.read().unwrap().is_some();
+        let has_tls = !self.is_tls && self.tls.read().unwrap_or_else(|e| e.into_inner()).is_some();
         let mut lines = vec![
             format!("250-{}", self.config.smtp_hostname),
             format!("250-SIZE {}", self.config.max_message_bytes),
@@ -556,7 +638,7 @@ impl Session {
                 .await;
             return Next::Close;
         }
-        let acceptor = self.tls.read().unwrap().clone();
+        let acceptor = self.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(acceptor) = acceptor else {
             let _ = self.reply(reader, "454 4.7.0 TLS not available").await;
             return Next::Continue;
@@ -591,6 +673,7 @@ impl Session {
         if let Some(declared_size) = parse_size_param(arg)
             && declared_size > self.config.max_message_bytes
         {
+            self.metrics.message_rejected_too_large();
             let _ = self
                 .reply(reader, "552 5.3.4 Message size exceeds fixed maximum")
                 .await;
@@ -720,8 +803,15 @@ impl Session {
         let recipients = std::mem::take(&mut self.rcpt_to);
         self.rcpt_seen.clear();
         let now = Store::now_secs();
-        let raw_arc = Arc::new(raw_bytes);
         let peer_ip = self.peer.ip();
+        let raw_with_trace = prepend_received_header(
+            peer_ip,
+            &self.config.smtp_hostname,
+            self.is_tls,
+            now,
+            raw_bytes,
+        );
+        let raw_arc = Arc::new(raw_with_trace);
         let byte_len = raw_arc.len();
 
         let st_plan = self.store.clone();
@@ -1363,10 +1453,109 @@ fn parse_size_param(arg: &str) -> Option<usize> {
     None
 }
 
+/// Prepend an RFC 5321 §4.4 `Received:` trace header to an inbound message.
+fn prepend_received_header(
+    peer_ip: IpAddr,
+    hostname: &str,
+    is_tls: bool,
+    now_secs: i64,
+    raw: Vec<u8>,
+) -> Vec<u8> {
+    let proto = if is_tls { "ESMTPS" } else { "ESMTP" };
+    let ip_literal = match peer_ip {
+        IpAddr::V4(v4) => format!("[{v4}]"),
+        IpAddr::V6(v6) => format!("[IPv6:{v6}]"),
+    };
+    let date = format_rfc2822_utc(now_secs);
+    let header = format!("Received: from {ip_literal} by {hostname} with {proto}; {date}\r\n");
+    let mut out = Vec::with_capacity(header.len() + raw.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&raw);
+    out
+}
+
+/// Format a Unix timestamp as an RFC 2822 / RFC 5322 UTC date-time string
+/// (e.g. `Thu, 01 Jan 1970 00:00:00 +0000`) without external date crates.
+fn format_rfc2822_utc(epoch_secs: i64) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = epoch_secs.max(0);
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // 1970-01-01 was Thursday (index 4).
+    let dow = ((days + 4).rem_euclid(7)) as usize;
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} +0000",
+        DAYS[dow],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        hour,
+        minute,
+        second
+    )
+}
+
 #[cfg(test)]
 mod rate_tracker_tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn ipv6_rate_limit_normalizes_to_64_and_unmaps_v4() {
+        let mut tracker = RateTracker::default();
+        let a = IpAddr::V6("2001:db8:abcd:1::1".parse::<Ipv6Addr>().unwrap());
+        let b = IpAddr::V6("2001:db8:abcd:1::ffff:2".parse::<Ipv6Addr>().unwrap());
+        let other_subnet = IpAddr::V6("2001:db8:abcd:2::1".parse::<Ipv6Addr>().unwrap());
+
+        assert_eq!(rate_limit_key(a), rate_limit_key(b));
+        assert_ne!(rate_limit_key(a), rate_limit_key(other_subnet));
+
+        assert!(tracker.try_acquire_conn(a, 1));
+        assert!(!tracker.try_acquire_conn(b, 1));
+        assert!(tracker.try_acquire_conn(other_subnet, 1));
+        tracker.release_conn(b);
+        assert!(tracker.try_acquire_conn(a, 1));
+
+        let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+        let mapped = IpAddr::V6("::ffff:198.51.100.9".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(rate_limit_key(mapped), v4);
+    }
+
+    #[test]
+    fn received_header_uses_rfc5321_format_and_rfc2822_date() {
+        let peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let out =
+            prepend_received_header(peer, "mx.example.org", true, 0, b"From: a@b\r\n".to_vec());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Received: from [203.0.113.7] by mx.example.org with ESMTPS; Thu, 01 Jan 1970 00:00:00 +0000\r\nFrom: a@b\r\n"
+        );
+
+        let v6 = IpAddr::V6("2001:db8::5".parse::<Ipv6Addr>().unwrap());
+        let out_v6 =
+            prepend_received_header(v6, "mx.example.org", false, 1_700_000_000, Vec::new());
+        assert_eq!(
+            String::from_utf8(out_v6).unwrap(),
+            "Received: from [IPv6:2001:db8::5] by mx.example.org with ESMTP; Tue, 14 Nov 2023 22:13:20 +0000\r\n"
+        );
+    }
 
     #[test]
     fn check_msg_rate_does_not_mutate_or_allocate() {

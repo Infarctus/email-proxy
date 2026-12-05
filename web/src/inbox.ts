@@ -217,6 +217,7 @@ export function renderInboxHeader(): void {
     lockBtn.addEventListener('click', async () => {
       try {
         let body: string | null = null;
+        let chosenPw: string | null = null;
         if (passwordMode()) {
           const pw = await askPassword({
             title: 'Lock address',
@@ -225,9 +226,13 @@ export function renderInboxHeader(): void {
             submit: 'Lock',
           });
           if (pw === null) return;
+          chosenPw = pw;
           body = JSON.stringify({ password: pw });
         }
         await api(`/api/addresses/${encodeURIComponent(addr.local_part)}/lock`, { method: 'POST', ...(body ? { body } : {}) });
+        if (chosenPw !== null) {
+          state.addrPasswords.set(addr.local_part, chosenPw);
+        }
         toast(passwordMode()
           ? `Locked ${addr.email} — protected by your password`
           : `Locked ${addr.email} for ${lockLongLabel(state.me!)}`);

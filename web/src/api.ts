@@ -50,6 +50,11 @@ export function secureDownload(path: string, filename: string): void {
   const pw = state.currentLocalPart ? state.addrPasswords.get(state.currentLocalPart) : null;
   fetch(path, { credentials: 'same-origin', redirect: 'manual', headers: pw ? { 'X-Inbox-Password': pw } : {} })
     .then((res) => {
+      if (res.type === 'opaqueredirect' || res.status === 401) {
+        onSessionExpired?.();
+        location.reload();
+        throw new Error('Session expired — redirecting to login');
+      }
       if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
       return res.blob();
     })

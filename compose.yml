@@ -53,6 +53,12 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/email-proxy", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 volumes:
   email-proxy-data:

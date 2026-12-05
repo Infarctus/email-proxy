@@ -214,6 +214,63 @@ impl Store {
 
     // ---- Reading, Extending, Downloading & Deleting Messages ----
 
+    /// Shared message authorization check used by all message endpoints.
+    ///
+    /// Expired temporary locks (both user-locked and password-locked) are
+    /// checked and purged *before* verifying password hashes or ownership so
+    /// messages inside an expired lock are never accessible during the window
+    /// before the periodic janitor runs.
+    #[allow(clippy::too_many_arguments)]
+    fn authorize_message_access_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        op: &str,
+        msg_id: &str,
+        local_part: &str,
+        owner_id: Option<&str>,
+        locked_until: Option<i64>,
+        is_permanent: bool,
+        lock_hash: Option<&str>,
+        user_id: &str,
+        password: Option<&str>,
+        verified_hash: Option<&str>,
+        now: i64,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        if is_permanent {
+            if owner_id != Some(user_id) {
+                return Err(StoreError::LockedByOther);
+            }
+            return Ok(None);
+        }
+
+        if let Some(until) = locked_until
+            && until <= now
+        {
+            let expired_blobs = Self::purge_expired_lock_for_local_part(tx, local_part, now)?;
+            return Ok(Some(expired_blobs));
+        }
+
+        if let Some(hash) = lock_hash {
+            if verified_hash != Some(hash) {
+                self.check_password_gate(hash, password)?;
+            }
+        } else if locked_until.is_some() {
+            if owner_id != Some(user_id) {
+                return Err(StoreError::LockedByOther);
+            }
+        } else if owner_id.is_some() {
+            tracing::error!(
+                local_part = %local_part,
+                msg_id = %msg_id,
+                op = %op,
+                "Unexpected address state: owned but neither permanent nor locked"
+            );
+            return Err(StoreError::LockedByOther);
+        }
+
+        Ok(None)
+    }
+
     pub fn read_message(
         &self,
         user_id: &str,
@@ -222,7 +279,7 @@ impl Store {
         now: i64,
     ) -> Result<MessageDetail, StoreError> {
         let blob_path = self.blob_path_checked(msg_id)?;
-        let verified_hash = self.preverify_message_password(msg_id, password, Some(now))?;
+        let verified_hash = self.preverify_message_password(msg_id, password, now, true)?;
 
         let meta = {
             let mut conn = self.lock_conn();
@@ -271,36 +328,24 @@ impl Store {
                 return Err(StoreError::NotFound);
             };
 
-            let is_permanent = is_perm_i != 0;
-            if is_permanent {
-                if owner_id.as_deref() != Some(user_id) {
-                    tx.commit()?;
-                    return Err(StoreError::LockedByOther);
-                }
-            } else if let Some(hash) = lock_hash.as_deref() {
-                if verified_hash.as_deref() != Some(hash) {
-                    self.check_password_gate(hash, password)?;
-                }
-            } else if let Some(until) = locked_until {
-                if until <= now {
-                    let to_unlink = Self::purge_expired_lock_for_local_part(&tx, &local_part, now)?;
-                    tx.commit()?;
-                    drop(conn);
-                    self.unlink_blobs(&to_unlink);
-                    return Err(StoreError::NotFound);
-                }
-                if owner_id.as_deref() != Some(user_id) {
-                    tx.commit()?;
-                    return Err(StoreError::LockedByOther);
-                }
-            } else if owner_id.is_some() {
-                tracing::error!(
-                    local_part = %local_part,
-                    msg_id = %msg_id,
-                    "Unexpected address state in read_message: owned but neither permanent nor locked"
-                );
+            if let Some(to_unlink) = self.authorize_message_access_tx(
+                &tx,
+                "read_message",
+                msg_id,
+                &local_part,
+                owner_id.as_deref(),
+                locked_until,
+                is_perm_i != 0,
+                lock_hash.as_deref(),
+                user_id,
+                password,
+                verified_hash.as_deref(),
+                now,
+            )? {
                 tx.commit()?;
-                return Err(StoreError::LockedByOther);
+                drop(conn);
+                self.unlink_blobs(&to_unlink);
+                return Err(StoreError::NotFound);
             }
 
             tx.commit()?;
@@ -377,45 +422,45 @@ impl Store {
         now: i64,
     ) -> Result<RawBlob, StoreError> {
         let blob_path = self.blob_path_checked(msg_id)?;
-        let verified_hash = self.preverify_message_password(msg_id, password, Some(now))?;
+        let verified_hash = self.preverify_message_password(msg_id, password, now, true)?;
         {
-            let conn = self.lock_conn();
-            let row: Option<RawAccessRow> = conn
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            let row: Option<AttachmentAccessRow> = tx
                 .query_row(
-                    "SELECT a.owner_id, a.locked_until, a.is_permanent, a.lock_password_hash
+                    "SELECT a.local_part, a.owner_id, a.locked_until, a.is_permanent, a.lock_password_hash
                      FROM messages m
                      JOIN addresses a ON a.id = m.address_id
                      WHERE m.id = ?1 AND m.expires_at > ?2",
                     params![msg_id, now],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
 
-            let Some((owner_id, locked_until, is_perm_i, lock_hash)) = row else {
+            let Some((local_part, owner_id, locked_until, is_perm_i, lock_hash)) = row else {
+                tx.commit()?;
                 return Err(StoreError::NotFound);
             };
-            if is_perm_i != 0 {
-                if owner_id.as_deref() != Some(user_id) {
-                    return Err(StoreError::LockedByOther);
-                }
-            } else if let Some(hash) = lock_hash.as_deref() {
-                if verified_hash.as_deref() != Some(hash) {
-                    self.check_password_gate(hash, password)?;
-                }
-            } else if let Some(until) = locked_until {
-                if until <= now {
-                    return Err(StoreError::NotFound);
-                }
-                if owner_id.as_deref() != Some(user_id) {
-                    return Err(StoreError::LockedByOther);
-                }
-            } else if owner_id.is_some() {
-                tracing::error!(
-                    msg_id = %msg_id,
-                    "Unexpected address state in get_raw_message_encoded: owned but neither permanent nor locked"
-                );
-                return Err(StoreError::LockedByOther);
+            if let Some(to_unlink) = self.authorize_message_access_tx(
+                &tx,
+                "get_raw_message_encoded",
+                msg_id,
+                &local_part,
+                owner_id.as_deref(),
+                locked_until,
+                is_perm_i != 0,
+                lock_hash.as_deref(),
+                user_id,
+                password,
+                verified_hash.as_deref(),
+                now,
+            )? {
+                tx.commit()?;
+                drop(conn);
+                self.unlink_blobs(&to_unlink);
+                return Err(StoreError::NotFound);
             }
+            tx.commit()?;
         }
 
         let disk_bytes = match fs::read(&blob_path) {
@@ -482,7 +527,7 @@ impl Store {
         now: i64,
     ) -> Result<i64, StoreError> {
         let _ = Self::validate_msg_id(msg_id)?;
-        let verified_hash = self.preverify_message_password(msg_id, password, Some(now))?;
+        let verified_hash = self.preverify_message_password(msg_id, password, now, true)?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
@@ -513,35 +558,24 @@ impl Store {
             return Err(StoreError::NotFound);
         };
 
-        if is_perm_i != 0 {
-            if owner_id.as_deref() != Some(user_id) {
-                tx.commit()?;
-                return Err(StoreError::LockedByOther);
-            }
-        } else if let Some(hash) = lock_hash.as_deref() {
-            if verified_hash.as_deref() != Some(hash) {
-                self.check_password_gate(hash, password)?;
-            }
-        } else if let Some(until) = locked_until {
-            if until <= now {
-                let expired_blobs = Self::purge_expired_lock_for_local_part(&tx, &local_part, now)?;
-                tx.commit()?;
-                drop(conn);
-                self.unlink_blobs(&expired_blobs);
-                return Err(StoreError::NotFound);
-            }
-            if owner_id.as_deref() != Some(user_id) {
-                tx.commit()?;
-                return Err(StoreError::LockedByOther);
-            }
-        } else if owner_id.is_some() {
-            tracing::error!(
-                local_part = %local_part,
-                msg_id = %msg_id,
-                "Unexpected address state in extend_message: owned but neither permanent nor locked"
-            );
+        if let Some(expired_blobs) = self.authorize_message_access_tx(
+            &tx,
+            "extend_message",
+            msg_id,
+            &local_part,
+            owner_id.as_deref(),
+            locked_until,
+            is_perm_i != 0,
+            lock_hash.as_deref(),
+            user_id,
+            password,
+            verified_hash.as_deref(),
+            now,
+        )? {
             tx.commit()?;
-            return Err(StoreError::LockedByOther);
+            drop(conn);
+            self.unlink_blobs(&expired_blobs);
+            return Err(StoreError::NotFound);
         }
 
         let new_until = now + unread_ttl_secs;
@@ -573,7 +607,7 @@ impl Store {
         now: i64,
     ) -> Result<(), StoreError> {
         let _ = Self::validate_msg_id(msg_id)?;
-        let verified_hash = self.preverify_message_password(msg_id, password, None)?;
+        let verified_hash = self.preverify_message_password(msg_id, password, now, false)?;
         let to_unlink = {
             let mut conn = self.lock_conn();
             let tx = conn.transaction()?;
@@ -602,36 +636,24 @@ impl Store {
                 return Err(StoreError::NotFound);
             };
 
-            if is_perm_i != 0 {
-                if owner_id.as_deref() != Some(user_id) {
-                    tx.commit()?;
-                    return Err(StoreError::LockedByOther);
-                }
-            } else if let Some(hash) = lock_hash.as_deref() {
-                if verified_hash.as_deref() != Some(hash) {
-                    self.check_password_gate(hash, password)?;
-                }
-            } else if let Some(until) = locked_until {
-                if until <= now {
-                    let expired_blobs =
-                        Self::purge_expired_lock_for_local_part(&tx, &local_part, now)?;
-                    tx.commit()?;
-                    drop(conn);
-                    self.unlink_blobs(&expired_blobs);
-                    return Err(StoreError::NotFound);
-                }
-                if owner_id.as_deref() != Some(user_id) {
-                    tx.commit()?;
-                    return Err(StoreError::LockedByOther);
-                }
-            } else if owner_id.is_some() {
-                tracing::error!(
-                    local_part = %local_part,
-                    msg_id = %msg_id,
-                    "Unexpected address state in delete_message: owned but neither permanent nor locked"
-                );
+            if let Some(expired_blobs) = self.authorize_message_access_tx(
+                &tx,
+                "delete_message",
+                msg_id,
+                &local_part,
+                owner_id.as_deref(),
+                locked_until,
+                is_perm_i != 0,
+                lock_hash.as_deref(),
+                user_id,
+                password,
+                verified_hash.as_deref(),
+                now,
+            )? {
                 tx.commit()?;
-                return Err(StoreError::LockedByOther);
+                drop(conn);
+                self.unlink_blobs(&expired_blobs);
+                return Err(StoreError::NotFound);
             }
 
             tx.execute("DELETE FROM messages WHERE id = ?1", params![msg_id])?;

@@ -40,4 +40,7 @@ ENV SMTP_BIND=0.0.0.0:2525 \
 VOLUME ["/data"]
 EXPOSE 2525 18025
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/email-proxy", "--healthcheck"]
+
 ENTRYPOINT ["/usr/local/bin/email-proxy"]

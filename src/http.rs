@@ -384,6 +384,8 @@ where
     }
 }
 
+const PASSWORD_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn run_blocking_with_password_permit<F, T>(
     sem: &Arc<Semaphore>,
     needs_permit: bool,
@@ -394,12 +396,18 @@ where
     T: Send + 'static,
 {
     let _permit = if needs_permit {
-        match sem.clone().acquire_owned().await {
-            Ok(p) => Some(p),
-            Err(_) => {
+        match tokio::time::timeout(PASSWORD_ACQUIRE_TIMEOUT, sem.clone().acquire_owned()).await {
+            Ok(Ok(p)) => Some(p),
+            Ok(Err(_)) => {
                 return Err(Box::new(ApiError::resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Internal worker error",
+                )));
+            }
+            Err(_) => {
+                return Err(Box::new(ApiError::resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Server busy verifying passwords; please retry shortly",
                 )));
             }
         }

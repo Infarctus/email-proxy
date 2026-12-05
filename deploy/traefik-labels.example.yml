@@ -28,7 +28,8 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=proxy"
-      - "traefik.http.routers.email-proxy.rule=Host(`inbox.example.org`)"
+      # Keep `/metrics` internal-only (do not route external users to operational counters).
+      - "traefik.http.routers.email-proxy.rule=Host(`inbox.example.org`) && !Path(`/metrics`)"
       - "traefik.http.routers.email-proxy.entrypoints=websecure"
       - "traefik.http.routers.email-proxy.tls=true"
       - "traefik.http.routers.email-proxy.tls.certresolver=letsencrypt"
