@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,7 +8,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Form, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -102,7 +104,7 @@ impl Drop for SseGuard {
 }
 
 #[derive(Debug, Clone)]
-struct AuthUser {
+struct AuthenticatedUser {
     id: String,
     name: String,
 }
@@ -166,8 +168,9 @@ fn map_store_error(err: StoreError) -> Response {
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+#[allow(deprecated)] // ring 0.17 still exposes the documented helper here.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 /// Return the value of `name` only when the header appears exactly once.
@@ -188,13 +191,13 @@ fn inbox_password(headers: &HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_user(headers: &HeaderMap, config: &Config) -> Result<AuthUser, Box<Response>> {
+fn extract_user(headers: &HeaderMap, config: &Config) -> Result<AuthenticatedUser, Box<Response>> {
     let auth = &config.auth;
 
     if let Some(expected) = config.internal_auth_token.as_deref() {
         let matched = single_header_value(headers, &auth.internal_header)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|provided| ct_eq(provided.as_bytes(), expected.as_bytes()));
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
         if !matched {
             tracing::warn!(
                 header = %auth.internal_header,
@@ -209,7 +212,7 @@ fn extract_user(headers: &HeaderMap, config: &Config) -> Result<AuthUser, Box<Re
 
     // AUTH_MODE=none: serve every request as a single fixed user.
     if auth.mode == AuthMode::None {
-        return Ok(AuthUser {
+        return Ok(AuthenticatedUser {
             id: auth.anonymous_user_id.clone(),
             name: auth.anonymous_user_name.clone(),
         });
@@ -240,7 +243,7 @@ fn extract_user(headers: &HeaderMap, config: &Config) -> Result<AuthUser, Box<Re
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("User {id}"));
 
-    Ok(AuthUser { id, name })
+    Ok(AuthenticatedUser { id, name })
 }
 
 /// CSRF guard for all state-changing endpoints (POST / PUT / DELETE).
@@ -273,6 +276,73 @@ fn verify_csrf(headers: &HeaderMap, config: &Config) -> Result<(), Box<Response>
         }
     }
     Ok(())
+}
+
+impl FromRequestParts<AppState> for AuthenticatedUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        extract_user(&parts.headers, &state.config).map_err(|response| *response)
+    }
+}
+
+/// An authenticated user whose state-changing request also passed the CSRF
+/// checks. Axum runs the authentication part first, matching the historical
+/// handler order.
+#[derive(Debug, Clone)]
+struct VerifiedUser(AuthenticatedUser);
+
+impl Deref for VerifiedUser {
+    type Target = AuthenticatedUser;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl FromRequestParts<AppState> for VerifiedUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let user = AuthenticatedUser::from_request_parts(parts, state).await?;
+        verify_csrf(&parts.headers, &state.config).map_err(|response| *response)?;
+        Ok(Self(user))
+    }
+}
+
+/// CSRF guard for handlers that do not require an authenticated user.
+struct CsrfChecked;
+
+impl FromRequestParts<AppState> for CsrfChecked {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        verify_csrf(&parts.headers, &state.config).map_err(|response| *response)?;
+        Ok(Self)
+    }
+}
+
+/// Optional password supplied through `X-Inbox-Password`.
+struct InboxPassword(Option<String>);
+
+impl FromRequestParts<AppState> for InboxPassword {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(inbox_password(&parts.headers)))
+    }
 }
 
 async fn run_blocking<F, T>(f: F) -> Result<T, Box<Response>>
@@ -379,10 +449,7 @@ async fn healthz(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = extract_user(&headers, &state.config) {
-        return *resp;
-    }
+async fn index(_user: AuthenticatedUser) -> Response {
     let mut resp = Html(INDEX_HTML).into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -401,10 +468,7 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
     resp
 }
 
-async fn app_js(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = extract_user(&headers, &state.config) {
-        return *resp;
-    }
+async fn app_js(_user: AuthenticatedUser) -> Response {
     let mut resp = (StatusCode::OK, APP_JS).into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -422,10 +486,7 @@ async fn app_js(State(state): State<AppState>, headers: HeaderMap) -> Response {
     resp
 }
 
-async fn app_css(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = extract_user(&headers, &state.config) {
-        return *resp;
-    }
+async fn app_css(_user: AuthenticatedUser) -> Response {
     let mut resp = (StatusCode::OK, APP_CSS).into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -456,32 +517,50 @@ struct MeResponse {
     permanent_slots_max: usize,
     lock_days: i64,
     max_lock_days: i64,
+    // Raw values so new clients can render arbitrary TTLs exactly; the
+    // rounded hour/day fields above stay for older clients.
+    unread_ttl_secs: i64,
+    read_ttl_secs: i64,
+    permanent_unread_ttl_secs: i64,
+    permanent_read_ttl_secs: i64,
+    lock_duration_secs: i64,
+    max_lock_horizon_secs: i64,
+    tombstone_ttl_secs: i64,
     email_forwarding_enabled: bool,
     discord_forwarding_enabled: bool,
     smtp_relay_configured: bool,
 }
 
-async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
+/// Keep legacy hour/day fields from showing zero for a positive sub-unit TTL.
+/// Otherwise preserve the historical floor division.
+fn legacy_ttl_units(value: i64, unit: i64) -> i64 {
+    if value <= 0 { 0 } else { (value / unit).max(1) }
+}
+
+async fn get_me(State(state): State<AppState>, user: AuthenticatedUser) -> Response {
     no_store_json(MeResponse {
         id: user.id,
         name: user.name,
         domain: state.config.mail_domain.clone(),
         auth_mode: state.config.auth.mode.as_str().to_string(),
-        unread_ttl_hours: state.config.unread_ttl_secs / 3600,
-        read_ttl_hours: state.config.read_ttl_secs / 3600,
-        permanent_unread_ttl_days: state.config.permanent_unread_ttl_secs / 86400,
-        permanent_read_ttl_hours: state.config.permanent_read_ttl_secs / 3600,
+        unread_ttl_hours: legacy_ttl_units(state.config.unread_ttl_secs, 3600),
+        read_ttl_hours: legacy_ttl_units(state.config.read_ttl_secs, 3600),
+        permanent_unread_ttl_days: legacy_ttl_units(state.config.permanent_unread_ttl_secs, 86400),
+        permanent_read_ttl_hours: legacy_ttl_units(state.config.permanent_read_ttl_secs, 3600),
         permanent_slots_max: if state.config.permanent_slots_enabled() {
             state.config.max_permanent_per_user
         } else {
             0
         },
-        lock_days: state.config.lock_duration_secs / 86400,
-        max_lock_days: state.config.max_lock_horizon_secs / 86400,
+        lock_days: legacy_ttl_units(state.config.lock_duration_secs, 86400),
+        max_lock_days: legacy_ttl_units(state.config.max_lock_horizon_secs, 86400),
+        unread_ttl_secs: state.config.unread_ttl_secs,
+        read_ttl_secs: state.config.read_ttl_secs,
+        permanent_unread_ttl_secs: state.config.permanent_unread_ttl_secs,
+        permanent_read_ttl_secs: state.config.permanent_read_ttl_secs,
+        lock_duration_secs: state.config.lock_duration_secs,
+        max_lock_horizon_secs: state.config.max_lock_horizon_secs,
+        tombstone_ttl_secs: state.config.tombstone_ttl_secs,
         email_forwarding_enabled: state.config.enable_email_forwarding,
         discord_forwarding_enabled: state.config.enable_discord_forwarding,
         smtp_relay_configured: state.forwarder.is_relay_configured(),
@@ -490,14 +569,10 @@ async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
 // ---- User Forwarding Settings ----
 
-async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn get_settings(State(state): State<AppState>, user: AuthenticatedUser) -> Response {
     if !state.config.any_forwarding_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
     let store = state.store.clone();
     match run_blocking(move || store.get_user_settings(&user.id, Store::now_secs())).await {
         Ok(view) => no_store_json::<UserSettingsView>(view),
@@ -582,7 +657,7 @@ struct UpdateSettingsRequest {
 
 async fn update_settings(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Json(body): Json<UpdateSettingsRequest>,
 ) -> Response {
     if !state.config.any_forwarding_enabled() {
@@ -597,13 +672,6 @@ async fn update_settings(
         && (body.default_forward_webhook.is_some() || body.clear_webhook)
     {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
     }
     let store = state.store.clone();
     let uid = user.id.clone();
@@ -651,18 +719,11 @@ struct ResendVerificationResponse {
 
 async fn resend_email_verification(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     body: Option<Json<ResendVerificationRequest>>,
 ) -> Response {
     if !state.config.enable_email_forwarding {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
     }
 
     let requested = body
@@ -736,18 +797,11 @@ struct TestForwardingResponse {
 
 async fn test_forwarding(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Json(body): Json<TestForwardingRequest>,
 ) -> Response {
     if !state.config.any_forwarding_enabled() {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
     }
 
     if !matches!(body.target.as_str(), "webhook" | "email") {
@@ -958,14 +1012,9 @@ struct SseMailPayload<'a> {
 
 async fn sse_events(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: AuthenticatedUser,
     Query(query): Query<EventsQuery>,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-
     {
         let mut counts = state.sse_counts.lock().unwrap_or_else(|e| e.into_inner());
         let entry = counts.entry(user.id.clone()).or_insert(0);
@@ -1079,11 +1128,7 @@ impl Serialize for AddressesResponse {
     }
 }
 
-async fn list_addresses(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
+async fn list_addresses(State(state): State<AppState>, user: AuthenticatedUser) -> Response {
     let store = state.store.clone();
     match run_blocking(move || store.list_user_addresses(&user.id, Store::now_secs())).await {
         Ok((permanent, locked)) => no_store_json(AddressesResponse { permanent, locked }),
@@ -1100,16 +1145,9 @@ struct CreatePermanentRequest {
 
 async fn create_permanent(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Json(body): Json<CreatePermanentRequest>,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
     match run_blocking(move || {
         store.create_permanent_address(
@@ -1129,16 +1167,9 @@ async fn create_permanent(
 
 async fn promote_address(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Path(local_part): Path<String>,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
     match run_blocking(move || {
         store.promote_to_permanent(&user.id, &user.name, &local_part, Store::now_secs())
@@ -1167,8 +1198,9 @@ struct UpdateForwardingRequest {
 
 async fn update_address_forwarding(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Path(local_part): Path<String>,
+    inbox: InboxPassword,
     Json(body): Json<UpdateForwardingRequest>,
 ) -> Response {
     if !state.config.any_forwarding_enabled() {
@@ -1188,13 +1220,6 @@ async fn update_address_forwarding(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
     let patch = ForwardingPatch {
         forward_email_enabled: body.forward_email_enabled,
@@ -1205,7 +1230,7 @@ async fn update_address_forwarding(
         forward_webhook_override: body.forward_webhook_override,
         clear_webhook_override: body.clear_webhook_override,
     };
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     let uid = user.id.clone();
     let (addr, email_needing_verification) =
@@ -1253,16 +1278,9 @@ fn default_format() -> String {
 
 async fn generate_address(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Json(body): Json<GenerateRequest>,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
     let needs_permit =
         body.lock && (state.config.auth.mode == AuthMode::None || body.password.is_some());
@@ -1291,15 +1309,12 @@ struct InboxResponse {
 
 async fn get_inbox(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: AuthenticatedUser,
     Path(local_part): Path<String>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
     let store = state.store.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.get_inbox_with_password(
@@ -1324,20 +1339,12 @@ struct LockRequest {
 
 async fn lock_address(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Path(local_part): Path<String>,
+    inbox: InboxPassword,
     body: Option<Json<LockRequest>>,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
-    let password = body
-        .and_then(|Json(b)| b.password)
-        .or_else(|| inbox_password(&headers));
+    let password = body.and_then(|Json(b)| b.password).or(inbox.0);
     let store = state.store.clone();
     let needs_permit = state.config.auth.mode == AuthMode::None || password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
@@ -1358,18 +1365,12 @@ async fn lock_address(
 
 async fn extend_lock(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Path(local_part): Path<String>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.extend_lock(
@@ -1388,18 +1389,12 @@ async fn extend_lock(
 
 async fn delete_address(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Path(local_part): Path<String>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.delete_address(
@@ -1420,18 +1415,12 @@ async fn delete_address(
 
 async fn read_message(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Path(msg_id): Path<String>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.read_message(&user.id, &msg_id, password.as_deref(), Store::now_secs())
@@ -1451,19 +1440,13 @@ struct ExtendMessageResponse {
 
 async fn extend_message(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Path(msg_id): Path<String>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
     let id_clone = msg_id.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.extend_message(&user.id, &id_clone, password.as_deref(), Store::now_secs())
@@ -1491,17 +1474,14 @@ struct HtmlResponse {
 
 async fn get_message_html(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: AuthenticatedUser,
     Path(msg_id): Path<String>,
     Query(query): Query<HtmlQuery>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
     let allow_remote = query.remote == 1;
     let store = state.store.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.get_html_srcdoc(
@@ -1521,18 +1501,12 @@ async fn get_message_html(
 
 async fn delete_message(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: VerifiedUser,
     Path(msg_id): Path<String>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
-    }
     let store = state.store.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.delete_message(&user.id, &msg_id, password.as_deref(), Store::now_secs())
@@ -1547,19 +1521,17 @@ async fn delete_message(
 async fn download_raw(
     State(state): State<AppState>,
     headers: HeaderMap,
+    user: AuthenticatedUser,
     Path(msg_id): Path<String>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
     let accept_gzip = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
     let store = state.store.clone();
     let msg_id_clone = msg_id.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.get_raw_message_encoded(
@@ -1613,15 +1585,12 @@ async fn download_raw(
 
 async fn download_attachment(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: AuthenticatedUser,
     Path((msg_id, idx)): Path<(String, usize)>,
+    inbox: InboxPassword,
 ) -> Response {
-    let user = match extract_user(&headers, &state.config) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
     let store = state.store.clone();
-    let password = inbox_password(&headers);
+    let password = inbox.0;
     let needs_permit = password.is_some();
     match run_blocking_with_password_permit(&state.password_sem, needs_permit, move || {
         store.get_attachment(
@@ -1837,14 +1806,11 @@ async fn get_forward_verify(
 
 async fn post_forward_verify(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _csrf: CsrfChecked,
     form: Result<Form<VerifySubmitForm>, FormRejection>,
 ) -> Response {
     if !state.config.enable_email_forwarding {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    if let Err(r) = verify_csrf(&headers, &state.config) {
-        return *r;
     }
     let Ok(Form(body)) = form else {
         return verify_invalid_page();

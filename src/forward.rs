@@ -554,12 +554,14 @@ impl Forwarder {
             }));
         }
 
-        let footer_text = match (is_permanent, no_store) {
-            (true, true) => "Email Proxy · Permanent (forwarded & deleted, no copy)",
-            (true, false) => "Email Proxy · Permanent (copy kept: 7d unread / 24h read)",
-            (false, true) => "Email Proxy · Temporary locked (forwarded & deleted, no copy)",
-            (false, false) => "Email Proxy · Temporary locked (copy kept: 24h unread / 4h read)",
-        };
+        let footer_text = discord_footer_text(
+            is_permanent,
+            no_store,
+            self.config.permanent_unread_ttl_secs,
+            self.config.permanent_read_ttl_secs,
+            self.config.unread_ttl_secs,
+            self.config.read_ttl_secs,
+        );
 
         let payload = json!({
             "allowed_mentions": { "parse": [] },
@@ -798,5 +800,48 @@ fn format_verify_ttl(secs: i64) -> String {
         "1 second".to_string()
     } else {
         format!("{secs} seconds")
+    }
+}
+
+/// Footer shown on forwarded Discord messages. The copy-retention durations
+/// come from the live configuration so custom TTLs are described accurately.
+pub(crate) fn discord_footer_text(
+    is_permanent: bool,
+    no_store: bool,
+    permanent_unread_ttl_secs: i64,
+    permanent_read_ttl_secs: i64,
+    unread_ttl_secs: i64,
+    read_ttl_secs: i64,
+) -> String {
+    match (is_permanent, no_store) {
+        (true, true) => "Email Proxy · Permanent (forwarded & deleted, no copy)".to_string(),
+        (true, false) => format!(
+            "Email Proxy · Permanent (copy kept: {} unread / {} read)",
+            format_retention_ttl(permanent_unread_ttl_secs),
+            format_retention_ttl(permanent_read_ttl_secs)
+        ),
+        (false, true) => {
+            "Email Proxy · Temporary locked (forwarded & deleted, no copy)".to_string()
+        }
+        (false, false) => format!(
+            "Email Proxy · Temporary locked (copy kept: {} unread / {} read)",
+            format_retention_ttl(unread_ttl_secs),
+            format_retention_ttl(read_ttl_secs)
+        ),
+    }
+}
+
+/// Compact duration used by the Discord footer. Two days and up render as
+/// days; shorter values stay in hours so the default `24h` remains `24h`
+/// rather than becoming `1d`.
+fn format_retention_ttl(secs: i64) -> String {
+    if secs >= 2 * 86_400 && secs % 86_400 == 0 {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3_600 && secs % 3_600 == 0 {
+        format!("{}h", secs / 3_600)
+    } else if secs >= 60 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }

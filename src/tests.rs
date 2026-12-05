@@ -44,6 +44,7 @@ fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Config> {
         auth,
         log_level: "info".to_string(),
         config_file: None,
+        config_permissions_warning: None,
         unread_ttl_secs: 24 * 3600,
         read_ttl_secs: 4 * 3600,
         permanent_unread_ttl_secs: 7 * 24 * 3600,

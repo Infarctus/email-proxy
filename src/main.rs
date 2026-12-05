@@ -7,6 +7,8 @@ mod smtp;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_http_config;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -53,12 +55,7 @@ async fn main() {
     match &config.config_file {
         Some(path) => {
             tracing::info!(path = %path.display(), "Loaded configuration file");
-            // Re-read only to see whether the file itself holds a secret: the
-            // permission advice is about this file, not about values that an
-            // environment override supplied or replaced.
-            if let Ok(file) = config_file::load(path)
-                && let Some(warning) = config_file::secret_permissions_warning(path, &file)
-            {
+            if let Some(warning) = &config.config_permissions_warning {
                 tracing::warn!("{warning}");
             }
         }

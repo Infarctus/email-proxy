@@ -274,6 +274,9 @@ pub struct Config {
     pub log_level: String,
     /// Config file the values came from, if any.
     pub config_file: Option<PathBuf>,
+    /// Permission advice for the config file, computed while it is read at
+    /// startup so it never has to be reloaded.
+    pub config_permissions_warning: Option<String>,
 
     // Retention & lock rules (seconds)
     pub unread_ttl_secs: i64,
@@ -336,12 +339,17 @@ impl Config {
         let env = Env(&values);
 
         let path = config_file::discover(env.raw(config_file::CONFIG_FILE_ENV))?;
-        let file = match &path {
-            Some(found) => config_file::load(found)?,
-            None => FileConfig::default(),
+        let (file, config_permissions_warning) = match &path {
+            Some(found) => {
+                let file = config_file::load(found)?;
+                let warning = config_file::secret_permissions_warning(found, &file);
+                (file, warning)
+            }
+            None => (FileConfig::default(), None),
         };
 
-        let config = Self::merge(&env, &file, path)?;
+        let mut config = Self::merge(&env, &file, path)?;
+        config.config_permissions_warning = config_permissions_warning;
         config
             .validate()
             .map_err(|message| ConfigError::Invalid { message })?;
@@ -446,6 +454,7 @@ impl Config {
             public_origin,
             log_level,
             config_file: config_file_path,
+            config_permissions_warning: None,
             internal_auth_token,
             auth,
             unread_ttl_secs: pick(
