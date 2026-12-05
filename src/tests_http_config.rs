@@ -189,3 +189,181 @@ fn config_permission_warning_is_computed_during_load() {
     let config = load_config(&[("CONFIG_FILE", &plain_path)]);
     assert!(config.config_permissions_warning.is_none());
 }
+
+#[tokio::test]
+async fn forward_verify_disables_cloudflare_email_obfuscation_and_accepts_null_origin_form_post() {
+    let dir = TempDir::new().expect("temp dir");
+    let data_dir = dir.path().to_string_lossy().into_owned();
+    let config = Arc::new(load_config(&[
+        ("CONFIG_FILE", ""),
+        ("DATA_DIR", &data_dir),
+        ("PUBLIC_ORIGIN", "https://inbox.example.org"),
+    ]));
+    let store = Store::open(config.clone()).expect("open store");
+    let now = Store::now_secs();
+
+    let token = match store
+        .prepare_email_verification("user-1", "alice@outside.test", now)
+        .expect("prepare verification")
+    {
+        crate::store::VerifyPrep::SendToken { token, .. } => token,
+        other => panic!("expected SendToken, got {other:?}"),
+    };
+
+    let (events_tx, _) = broadcast::channel::<MailEvent>(4);
+    let app = http::router(AppState::new(
+        config.clone(),
+        store.clone(),
+        Forwarder::new(config),
+        events_tx,
+        Arc::new(AtomicBool::new(true)),
+    ));
+
+    // 1. GET /forward/verify must wrap the card in Cloudflare's <!--email_off--> markers
+    //    so strict CSP never leaves "[email protected]" placeholders undecoded.
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/forward/verify?token={token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(get_resp.into_body(), 65536)
+            .await
+            .expect("body")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(html.contains("<!--email_off-->"), "{html}");
+    assert!(html.contains("<!--/email_off-->"), "{html}");
+    assert!(html.contains("alice@outside.test"), "{html}");
+
+    // 2. Foreign Origin or cross-site Sec-Fetch-Site must still be rejected on POST /forward/verify.
+    let cross_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/forward/verify")
+                .header("origin", "https://evil.example")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token}&decision=confirm")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+
+    let cross_site = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/forward/verify")
+                .header("origin", "null")
+                .header("sec-fetch-site", "cross-site")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token}&decision=confirm")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+    // 3. Browser form POST from a Referrer-Policy: no-referrer page sends Origin: null
+    //    (with Sec-Fetch-Site: same-origin, or without it on older browsers) and must succeed.
+    let confirm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/forward/verify")
+                .header("origin", "null")
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token}&decision=confirm")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(confirm.status(), StatusCode::OK);
+    let confirm_html = String::from_utf8(
+        axum::body::to_bytes(confirm.into_body(), 65536)
+            .await
+            .expect("body")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(confirm_html.contains("<!--email_off-->"), "{confirm_html}");
+    assert!(
+        confirm_html.contains("alice@outside.test"),
+        "{confirm_html}"
+    );
+    assert!(
+        store
+            .is_email_verified_for_user("user-1", "alice@outside.test")
+            .expect("verify state")
+    );
+
+    // Also verify bare Origin: null (older browser without Sec-Fetch-Site) works on /forward/verify
+    // while authenticated API routes still reject bare Origin: null without Sec-Fetch-Site: same-origin.
+    let token2 = match store
+        .prepare_email_verification("user-2", "bob@outside.test", now)
+        .expect("prepare verification 2")
+    {
+        crate::store::VerifyPrep::SendToken { token, .. } => token,
+        other => panic!("expected SendToken, got {other:?}"),
+    };
+    let confirm_no_sfs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/forward/verify")
+                .header("origin", "null")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={token2}&decision=confirm")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(confirm_no_sfs.status(), StatusCode::OK);
+
+    let api_null_without_sfs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/addresses/generate")
+                .header("x-auth-user", "user-1")
+                .header("origin", "null")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"format":"short","lock":false}"#))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(api_null_without_sfs.status(), StatusCode::FORBIDDEN);
+
+    let api_null_with_same_origin = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/addresses/generate")
+                .header("x-auth-user", "user-1")
+                .header("origin", "null")
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"format":"short","lock":false}"#))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(api_null_with_same_origin.status(), StatusCode::OK);
+}

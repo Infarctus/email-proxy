@@ -270,9 +270,23 @@ fn extract_user(headers: &HeaderMap, config: &Config) -> Result<AuthenticatedUse
     Ok(AuthenticatedUser { id, name })
 }
 
-/// CSRF guard for all state-changing endpoints (POST / PUT / DELETE).
-fn verify_csrf(headers: &HeaderMap, config: &Config) -> Result<(), Box<Response>> {
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+/// CSRF guard for state-changing endpoints (POST / PUT / DELETE).
+///
+/// When `allow_null_origin` is false (default for authenticated API routes),
+/// `Origin: null` is only accepted when `Sec-Fetch-Site: same-origin` proves
+/// the request came from a same-origin document (browsers send `Origin: null`
+/// on same-origin `<form method="POST">` submissions from pages with
+/// `Referrer-Policy: no-referrer`). When `allow_null_origin` is true (public
+/// capability-token forms like `/forward/verify`), `Origin: null` is also
+/// permitted on browsers that omit `Sec-Fetch-Site`, while explicit cross-site
+/// `Sec-Fetch-Site` or foreign `Origin` headers are still blocked.
+fn verify_csrf_inner(
+    headers: &HeaderMap,
+    config: &Config,
+    allow_null_origin: bool,
+) -> Result<(), Box<Response>> {
+    let sfs = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    if let Some(sfs) = sfs
         && !matches!(sfs, "same-origin" | "none")
     {
         return Err(Box::new(ApiError::resp(
@@ -291,7 +305,8 @@ fn verify_csrf(headers: &HeaderMap, config: &Config) -> Result<(), Box<Response>
                 origin.eq_ignore_ascii_case(&format!("https://{h}"))
                     || origin.eq_ignore_ascii_case(&format!("http://{h}"))
             });
-        let allowed = origin == config.public_origin || host_matches;
+        let null_allowed = origin == "null" && (allow_null_origin || sfs == Some("same-origin"));
+        let allowed = origin == config.public_origin || host_matches || null_allowed;
         if !allowed {
             return Err(Box::new(ApiError::resp(
                 StatusCode::FORBIDDEN,
@@ -300,6 +315,10 @@ fn verify_csrf(headers: &HeaderMap, config: &Config) -> Result<(), Box<Response>
         }
     }
     Ok(())
+}
+
+fn verify_csrf(headers: &HeaderMap, config: &Config) -> Result<(), Box<Response>> {
+    verify_csrf_inner(headers, config, false)
 }
 
 impl FromRequestParts<AppState> for AuthenticatedUser {
@@ -340,7 +359,8 @@ impl FromRequestParts<AppState> for VerifiedUser {
     }
 }
 
-/// CSRF guard for handlers that do not require an authenticated user.
+/// CSRF guard for public capability-token HTML forms (`POST /forward/verify`),
+/// where `Referrer-Policy: no-referrer` causes browsers to send `Origin: null`.
 struct CsrfChecked;
 
 impl FromRequestParts<AppState> for CsrfChecked {
@@ -350,7 +370,7 @@ impl FromRequestParts<AppState> for CsrfChecked {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        verify_csrf(&parts.headers, &state.config).map_err(|response| *response)?;
+        verify_csrf_inner(&parts.headers, &state.config, true).map_err(|response| *response)?;
         Ok(Self)
     }
 }
@@ -1785,7 +1805,7 @@ fn verify_html_response(status: StatusCode, title: &str, body_html: &str) -> Res
          .err{{color:#fda4af}}\
          </style>\
          </head>\
-         <body><main class=\"card\"><div class=\"brand\">Email Proxy</div>{body_html}</main></body>\
+         <body><!--email_off--><main class=\"card\"><div class=\"brand\">Email Proxy</div>{body_html}</main><!--/email_off--></body>\
          </html>"
     );
     let mut resp = (status, Html(page)).into_response();
