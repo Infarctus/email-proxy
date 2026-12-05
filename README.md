@@ -9,8 +9,8 @@ dependencies beyond the OS.
                     ┌────────────────────────────────────┐
  MX (port 25) ────► │  email-proxy                       │
                     │  ├─ SMTP server (STARTTLS)         │
-                    │  ├─ HTTP API + web UI  (loopback)   │◄──── reverse proxy (TLS, auth)
-                    │  └─ SQLite store + blob files       │
+                    │  ├─ HTTP API + web UI  (loopback)  │◄──── reverse proxy (TLS, auth)
+                    │  └─ SQLite store + blob files      │
                     └────────────────────────────────────┘
 ```
 
