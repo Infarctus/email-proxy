@@ -66,9 +66,11 @@ test('config prefers second-precision fields when present', () => {
   assert.equal(ttlPairLabel(m, true), '36h / 45m');
 });
 
-test('config ignores non-positive second-precision values', () => {
+test('config ignores non-positive second-precision values except zero tombstone TTL', () => {
   const m = me({ unread_ttl_secs: 0, read_ttl_secs: -5, tombstone_ttl_secs: Number.NaN });
   assert.equal(unreadTtlSecs(m), 24 * 3600);
   assert.equal(readTtlSecs(m), 4 * 3600);
   assert.equal(tombstoneTtlSecs(m), 90 * 86400);
+  assert.equal(tombstoneTtlSecs(me({ tombstone_ttl_secs: 0 })), 0);
+  assert.equal(tombstoneTtlSecs(me({ tombstone_ttl_secs: -1 })), 90 * 86400);
 });

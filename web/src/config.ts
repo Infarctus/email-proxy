@@ -39,7 +39,10 @@ export function maxLockHorizonSecs(me: Me): number {
 }
 
 export function tombstoneTtlSecs(me: Me): number {
-  return pick(me.tombstone_ttl_secs, DEFAULT_TOMBSTONE_TTL_SECS);
+  const secs = me.tombstone_ttl_secs;
+  return typeof secs === 'number' && Number.isFinite(secs) && secs >= 0
+    ? secs
+    : DEFAULT_TOMBSTONE_TTL_SECS;
 }
 
 /** `unread / read` label for a permanent or temporary address. */

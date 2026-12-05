@@ -14,6 +14,7 @@ import {
   permanentUnreadTtlSecs,
   readTtlSecs,
   tombstoneLongLabel,
+  tombstoneTtlSecs,
   unreadTtlSecs,
 } from './config';
 import type { AddressView, ExtendAddressResponse, InboxResponse, Me } from './types';
@@ -260,8 +261,11 @@ export function renderInboxHeader(): void {
   const delBtn = el('delete-addr-btn');
   if (delBtn) {
     delBtn.addEventListener('click', async () => {
+      const cooldownNote = tombstoneTtlSecs(state.me!) > 0
+        ? ` (It will enter a cooldown of ${tombstoneLongLabel(state.me!)} so other users cannot claim it.)`
+        : '';
       const promptMsg = addr.is_permanent
-        ? `Release permanent slot ${addr.email} and delete all stored messages inside it? (It will enter a cooldown of ${tombstoneLongLabel(state.me!)} so other users cannot claim it.)`
+        ? `Release permanent slot ${addr.email} and delete all stored messages inside it?${cooldownNote}`
         : `Delete ${addr.email} and all messages inside it?`;
       if (!confirm(promptMsg)) return;
       try {

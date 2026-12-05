@@ -27,6 +27,9 @@ jobs:
       - name: Typecheck frontend
         working-directory: web
         run: pnpm check
+      - name: Test frontend
+        working-directory: web
+        run: pnpm test
       - name: Build frontend assets
         working-directory: web
         run: pnpm build
