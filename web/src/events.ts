@@ -1,7 +1,6 @@
 import { state } from './state';
 import { toast } from './toast';
-import { openInbox } from './inbox';
-import { loadAddresses } from './sidebar';
+import { actions } from './actions';
 import type { SsePayload } from './types';
 
 export function clearSseRefresh(): void {
@@ -23,9 +22,9 @@ export function scheduleSseRefresh(refreshInbox = false, forceHeader = false): v
     const forceHeaderRebuild = state.pendingForceHeader;
     state.pendingRefreshInbox = false;
     state.pendingForceHeader = false;
-    loadAddresses().catch(() => {});
+    actions.loadAddresses().catch(() => {});
     if (shouldRefreshInbox && state.currentLocalPart) {
-      openInbox(state.currentLocalPart, true, forceHeaderRebuild);
+      actions.openInbox(state.currentLocalPart, true, forceHeaderRebuild);
     }
   }, 250);
 }
@@ -97,8 +96,8 @@ export function initVisibilityWatcher(): void {
     if (document.hidden) {
       closeEvents();
     } else {
-      loadAddresses().catch(() => {});
-      if (state.currentLocalPart) openInbox(state.currentLocalPart, true);
+      actions.loadAddresses().catch(() => {});
+      if (state.currentLocalPart) actions.openInbox(state.currentLocalPart, true);
       connectEvents();
     }
   });

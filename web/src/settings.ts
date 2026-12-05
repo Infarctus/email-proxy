@@ -1,9 +1,8 @@
 import { state } from './state';
-import { $ } from './dom';
+import { mustEl } from './dom';
 import { toast } from './toast';
 import { api } from './api';
-import { openInbox } from './inbox';
-import { loadAddresses } from './sidebar';
+import { actions } from './actions';
 import type { ResendVerificationResponse, SettingsPatch, TestForwardingResponse, UserSettings } from './types';
 
 function anyForwardingEnabled(): boolean {
@@ -27,12 +26,12 @@ export function syncSettingsModal(): void {
   const emailEnabled = !!me.email_forwarding_enabled;
   const discordEnabled = !!me.discord_forwarding_enabled;
 
-  $('settings-email-section').hidden = !emailEnabled;
-  $('settings-webhook-section').hidden = !discordEnabled;
+  mustEl('settings-email-section').hidden = !emailEnabled;
+  mustEl('settings-webhook-section').hidden = !discordEnabled;
 
   if (emailEnabled) {
-    ($('set-email') as HTMLInputElement).value = s.default_forward_email || '';
-    const statusEl = $('saved-email-status');
+    (mustEl('set-email') as HTMLInputElement).value = s.default_forward_email || '';
+    const statusEl = mustEl('saved-email-status');
     if (!s.default_forward_email) {
       statusEl.textContent = 'No default forwarding email configured.';
     } else if (s.default_forward_email_verified) {
@@ -41,7 +40,7 @@ export function syncSettingsModal(): void {
       statusEl.innerHTML = '<span class="badge warn">Pending confirmation</span> Check the recipient inbox for the confirmation link before enabling email forwarding.';
     }
 
-    const relayWarn = $('relay-warning');
+    const relayWarn = mustEl('relay-warning');
     relayWarn.hidden = !!s.smtp_relay_configured;
     if (!s.smtp_relay_configured) {
       relayWarn.innerHTML = discordEnabled
@@ -50,46 +49,46 @@ export function syncSettingsModal(): void {
     }
 
     const fromLabel = s.relay_from || `forward@${me.domain}`;
-    $('relay-quota-hint').textContent = s.smtp_relay_configured
+    mustEl('relay-quota-hint').textContent = s.smtp_relay_configured
       ? `Sender: ${fromLabel} · Daily relay usage: ${s.daily_relay_used} / ${s.daily_relay_limit}`
       : `Sender: ${fromLabel} · Email relay activates once SMTP_RELAY_HOST is configured.`;
 
-    const resendBtn = $('resend-email-btn') as HTMLButtonElement;
+    const resendBtn = mustEl('resend-email-btn') as HTMLButtonElement;
     resendBtn.hidden = !s.default_forward_email || s.default_forward_email_verified;
     resendBtn.disabled = !s.default_forward_email || s.default_forward_email_verified || !s.smtp_relay_configured;
 
-    ($('clear-email-btn') as HTMLButtonElement).disabled = !s.default_forward_email;
-    ($('test-email-btn') as HTMLButtonElement).disabled =
+    (mustEl('clear-email-btn') as HTMLButtonElement).disabled = !s.default_forward_email;
+    (mustEl('test-email-btn') as HTMLButtonElement).disabled =
       !s.default_forward_email || !s.default_forward_email_verified || !s.smtp_relay_configured;
   }
 
   if (discordEnabled) {
-    ($('set-webhook') as HTMLInputElement).value = '';
-    $('saved-webhook-status').textContent = s.default_forward_webhook_set
+    (mustEl('set-webhook') as HTMLInputElement).value = '';
+    mustEl('saved-webhook-status').textContent = s.default_forward_webhook_set
       ? `Saved: ${s.default_forward_webhook_masked}`
       : 'No default Discord webhook configured.';
-    ($('clear-webhook-btn') as HTMLButtonElement).disabled = !s.default_forward_webhook_set;
-    ($('test-webhook-btn') as HTMLButtonElement).disabled = !s.default_forward_webhook_set;
+    (mustEl('clear-webhook-btn') as HTMLButtonElement).disabled = !s.default_forward_webhook_set;
+    (mustEl('test-webhook-btn') as HTMLButtonElement).disabled = !s.default_forward_webhook_set;
   }
 }
 
 export function openSettingsModal(): void {
   if (!anyForwardingEnabled()) return;
-  loadSettings().then(() => ($('settings-modal') as HTMLDialogElement).showModal()).catch((err: Error) => toast(err.message, true));
+  loadSettings().then(() => (mustEl('settings-modal') as HTMLDialogElement).showModal()).catch((err: Error) => toast(err.message, true));
 }
 
 export function initSettingsModal(): void {
-  $('open-settings-btn').addEventListener('click', openSettingsModal);
-  $('close-settings-btn').addEventListener('click', () => ($('settings-modal') as HTMLDialogElement).close());
-  $('cancel-settings-btn').addEventListener('click', () => ($('settings-modal') as HTMLDialogElement).close());
+  mustEl('open-settings-btn').addEventListener('click', openSettingsModal);
+  mustEl('close-settings-btn').addEventListener('click', () => (mustEl('settings-modal') as HTMLDialogElement).close());
+  mustEl('cancel-settings-btn').addEventListener('click', () => (mustEl('settings-modal') as HTMLDialogElement).close());
 
-  $('settings-form').addEventListener('submit', async (e) => {
+  mustEl('settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const me = state.me;
     if (!me || !anyForwardingEnabled()) return;
     const prevEmail = state.settings?.default_forward_email || '';
-    const emailVal = me.email_forwarding_enabled ? ($('set-email') as HTMLInputElement).value.trim() : '';
-    const webhookVal = me.discord_forwarding_enabled ? ($('set-webhook') as HTMLInputElement).value.trim() : '';
+    const emailVal = me.email_forwarding_enabled ? (mustEl('set-email') as HTMLInputElement).value.trim() : '';
+    const webhookVal = me.discord_forwarding_enabled ? (mustEl('set-webhook') as HTMLInputElement).value.trim() : '';
     const emailChanged = !!(emailVal && emailVal.toLowerCase() !== prevEmail.toLowerCase());
     const payload: SettingsPatch = {};
     if (emailChanged) payload.default_forward_email = emailVal;
@@ -108,13 +107,13 @@ export function initSettingsModal(): void {
       } else {
         toast('Forwarding settings saved');
       }
-      await loadAddresses();
-      if (state.currentLocalPart) await openInbox(state.currentLocalPart, true, true);
+      await actions.loadAddresses();
+      if (state.currentLocalPart) await actions.openInbox(state.currentLocalPart, true, true);
     } catch (err) { toast((err as Error).message, true); }
   });
 
-  $('resend-email-btn').addEventListener('click', async () => {
-    const btn = $('resend-email-btn') as HTMLButtonElement;
+  mustEl('resend-email-btn').addEventListener('click', async () => {
+    const btn = mustEl('resend-email-btn') as HTMLButtonElement;
     btn.disabled = true;
     try {
       const res = await api<ResendVerificationResponse>('/api/settings/verify-email', {
@@ -123,34 +122,34 @@ export function initSettingsModal(): void {
       });
       toast(res.message);
       await loadSettings();
-      await loadAddresses();
-      if (state.currentLocalPart) await openInbox(state.currentLocalPart, true, true);
+      await actions.loadAddresses();
+      if (state.currentLocalPart) await actions.openInbox(state.currentLocalPart, true, true);
     } catch (err) { toast((err as Error).message, true); }
     finally { syncSettingsModal(); }
   });
 
-  $('clear-email-btn').addEventListener('click', async () => {
+  mustEl('clear-email-btn').addEventListener('click', async () => {
     try {
       state.settings = await api<UserSettings>('/api/settings', { method: 'PUT', body: JSON.stringify({ clear_email: true }) });
       syncSettingsModal();
       toast('Default forwarding email cleared');
-      await loadAddresses();
-      if (state.currentLocalPart) await openInbox(state.currentLocalPart, true, true);
+      await actions.loadAddresses();
+      if (state.currentLocalPart) await actions.openInbox(state.currentLocalPart, true, true);
     } catch (err) { toast((err as Error).message, true); }
   });
 
-  $('clear-webhook-btn').addEventListener('click', async () => {
+  mustEl('clear-webhook-btn').addEventListener('click', async () => {
     try {
       state.settings = await api<UserSettings>('/api/settings', { method: 'PUT', body: JSON.stringify({ clear_webhook: true }) });
       syncSettingsModal();
       toast('Default Discord webhook cleared');
-      await loadAddresses();
-      if (state.currentLocalPart) await openInbox(state.currentLocalPart, true, true);
+      await actions.loadAddresses();
+      if (state.currentLocalPart) await actions.openInbox(state.currentLocalPart, true, true);
     } catch (err) { toast((err as Error).message, true); }
   });
 
-  $('test-webhook-btn').addEventListener('click', async () => {
-    const btn = $('test-webhook-btn') as HTMLButtonElement;
+  mustEl('test-webhook-btn').addEventListener('click', async () => {
+    const btn = mustEl('test-webhook-btn') as HTMLButtonElement;
     btn.disabled = true;
     try {
       const res = await api<TestForwardingResponse>('/api/settings/test', { method: 'POST', body: JSON.stringify({ target: 'webhook' }) });
@@ -159,8 +158,8 @@ export function initSettingsModal(): void {
     finally { syncSettingsModal(); }
   });
 
-  $('test-email-btn').addEventListener('click', async () => {
-    const btn = $('test-email-btn') as HTMLButtonElement;
+  mustEl('test-email-btn').addEventListener('click', async () => {
+    const btn = mustEl('test-email-btn') as HTMLButtonElement;
     btn.disabled = true;
     try {
       const res = await api<TestForwardingResponse>('/api/settings/test', { method: 'POST', body: JSON.stringify({ target: 'email' }) });

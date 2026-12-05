@@ -1,9 +1,10 @@
 import { state } from './state';
-import { $, esc } from './dom';
+import { mustEl, esc } from './dom';
 import { fmtAgo, fmtRemaining } from './format';
 import { copyText } from './toast';
 import { api } from './api';
-import { openInbox } from './inbox';
+import { actions } from './actions';
+import { ttlPairLabel } from './config';
 import type { AddressView, AddressesResponse } from './types';
 
 export async function loadAddresses(): Promise<void> {
@@ -29,9 +30,7 @@ export function renderAddrCard(a: AddressView): string {
     ? `<span class="badge perm">No-copy → ${esc(fwdBadges.join('+'))}</span>`
     : `<span>${a.unread_count > 0 ? `<span class="badge unread">${a.unread_count} unread</span> ` : ''}<span class="badge">${a.message_count} msg</span>${fwdActive ? ` <span class="badge perm">→ ${esc(fwdBadges.join('+'))}</span>` : ''}</span>`;
 
-  const permTtl = state.me
-    ? `${state.me.permanent_unread_ttl_days}d / ${state.me.permanent_read_ttl_hours}h`
-    : '7d / 24h';
+  const permTtl = state.me ? ttlPairLabel(state.me, true) : '7d / 24h';
   const rightMeta = anyFwdFeature && a.last_forward_error
     ? `<span class="badge err" title="${esc(a.last_forward_error)}">Fwd err</span>`
     : a.is_permanent
@@ -56,7 +55,7 @@ export function bindCardEvents(container: HTMLElement): void {
   container.querySelectorAll('.addr-card').forEach((el) => {
     el.addEventListener('click', (e) => {
       if ((e.target as HTMLElement).closest('.copy-addr-btn')) return;
-      openInbox((el as HTMLElement).dataset.lp as string);
+      actions.openInbox((el as HTMLElement).dataset.lp as string);
     });
   });
   container.querySelectorAll('.copy-addr-btn').forEach((btn) => {
@@ -69,11 +68,11 @@ export function bindCardEvents(container: HTMLElement): void {
 
 export function renderSidebar(): void {
   const maxPerm = state.me ? state.me.permanent_slots_max : 5;
-  $('perm-section').hidden = maxPerm < 1;
-  $('perm-count').textContent = `${state.permanent.length} / ${maxPerm}`;
-  ($('open-perm-modal-btn') as HTMLButtonElement).disabled = state.permanent.length >= maxPerm;
+  mustEl('perm-section').hidden = maxPerm < 1;
+  mustEl('perm-count').textContent = `${state.permanent.length} / ${maxPerm}`;
+  (mustEl('open-perm-modal-btn') as HTMLButtonElement).disabled = state.permanent.length >= maxPerm;
 
-  const permList = $('perm-list');
+  const permList = mustEl('perm-list');
   if (!state.permanent.length) {
     permList.innerHTML = '<div class="empty" style="padding:14px 8px;font-size:12px">No permanent addresses yet.</div>';
   } else {
@@ -81,8 +80,8 @@ export function renderSidebar(): void {
     bindCardEvents(permList);
   }
 
-  $('locked-count').textContent = String(state.locked.length);
-  const lockedList = $('locked-list');
+  mustEl('locked-count').textContent = String(state.locked.length);
+  const lockedList = mustEl('locked-list');
   if (!state.locked.length) {
     lockedList.innerHTML = '<div class="empty" style="padding:14px 8px;font-size:12px">No temporary locked addresses.</div>';
   } else {

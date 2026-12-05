@@ -1,15 +1,14 @@
 import { state } from './state';
-import { $, esc } from './dom';
+import { el, mustEl, esc } from './dom';
 import { fmtAgo } from './format';
 import { toast } from './toast';
 import { api } from './api';
-import { openInbox } from './inbox';
-import { loadAddresses } from './sidebar';
-import { openSettingsModal } from './settings';
+import { actions } from './actions';
+import { ttlPairLabel } from './config';
 import type { AddressView, ForwardingPatch, ResendVerificationResponse } from './types';
 
 export function renderForwardBar(): void {
-  const host = $('forward-bar-host');
+  const host = el('forward-bar-host');
   const addr = state.currentAddress;
   const me = state.me;
   const emailFeature = !!(me && me.email_forwarding_enabled);
@@ -23,9 +22,7 @@ export function renderForwardBar(): void {
   const discordEnabled = discordFeature && addr.forward_webhook_enabled;
   const fwdActive = emailEnabled || discordEnabled;
   const noStore = fwdActive && !addr.forward_keep_copy;
-  const keepTtlLabel = addr.is_permanent
-    ? `${me!.permanent_unread_ttl_days}d / ${me!.permanent_read_ttl_hours}h`
-    : `${me!.unread_ttl_hours}h / ${me!.read_ttl_hours}h`;
+  const keepTtlLabel = ttlPairLabel(me!, addr.is_permanent);
 
   const emailPending = emailFeature && !!addr.effective_forward_email && !addr.effective_forward_email_verified;
   const emailLabel = addr.effective_forward_email
@@ -140,7 +137,7 @@ export function renderForwardBar(): void {
         method: 'PUT',
         body: JSON.stringify(body),
       });
-      await Promise.all([openInbox(addr.local_part, false, true), loadAddresses()]);
+      await Promise.all([actions.openInbox(addr.local_part, false, true), actions.loadAddresses()]);
       return updated;
     } catch (err) {
       toast((err as Error).message, true);
@@ -149,7 +146,7 @@ export function renderForwardBar(): void {
     }
   };
 
-  const copyModeSel = $('fwd-copy-mode');
+  const copyModeSel = el('fwd-copy-mode');
   if (copyModeSel) {
     copyModeSel.addEventListener('change', (e) => {
       const keepCopy = (e.target as HTMLSelectElement).value === 'keep';
@@ -159,14 +156,14 @@ export function renderForwardBar(): void {
     });
   }
 
-  const toggleEmail = $('toggle-fwd-email') as HTMLInputElement | null;
+  const toggleEmail = el('toggle-fwd-email') as HTMLInputElement | null;
   if (toggleEmail) {
     toggleEmail.addEventListener('change', (e) => {
       const checked = (e.target as HTMLInputElement).checked;
       if (checked && !addr.effective_forward_email) {
         (e.target as HTMLInputElement).checked = false;
         toast('Configure a forwarding email in Forwarding settings or Custom targets first', true);
-        openSettingsModal();
+        actions.openSettingsModal();
         return;
       }
       if (checked && !addr.effective_forward_email_verified) {
@@ -178,21 +175,21 @@ export function renderForwardBar(): void {
     });
   }
 
-  const toggleWebhook = $('toggle-fwd-webhook') as HTMLInputElement | null;
+  const toggleWebhook = el('toggle-fwd-webhook') as HTMLInputElement | null;
   if (toggleWebhook) {
     toggleWebhook.addEventListener('change', (e) => {
       const checked = (e.target as HTMLInputElement).checked;
       if (checked && !addr.effective_forward_webhook_set) {
         (e.target as HTMLInputElement).checked = false;
         toast('Configure a Discord webhook in Forwarding settings or Custom targets first', true);
-        openSettingsModal();
+        actions.openSettingsModal();
         return;
       }
       applyToggle(emailEnabled, checked);
     });
   }
 
-  const resendAddrBtn = $('resend-addr-email-btn') as HTMLButtonElement | null;
+  const resendAddrBtn = el('resend-addr-email-btn') as HTMLButtonElement | null;
   if (resendAddrBtn && addr.effective_forward_email) {
     const targetEmail = addr.effective_forward_email;
     resendAddrBtn.addEventListener('click', async () => {
@@ -203,7 +200,7 @@ export function renderForwardBar(): void {
           body: JSON.stringify({ email: targetEmail }),
         });
         toast(res.message);
-        await Promise.all([openInbox(addr.local_part, false, true), loadAddresses()]);
+        await Promise.all([actions.openInbox(addr.local_part, false, true), actions.loadAddresses()]);
       } catch (err) {
         toast((err as Error).message, true);
         resendAddrBtn.disabled = !me!.smtp_relay_configured;
@@ -211,17 +208,17 @@ export function renderForwardBar(): void {
     });
   }
 
-  $('toggle-overrides-btn').addEventListener('click', () => {
+  mustEl('toggle-overrides-btn').addEventListener('click', () => {
     state.showOverrides = !state.showOverrides;
     renderForwardBar();
   });
 
-  const ovForm = $('override-form');
+  const ovForm = el('override-form');
   if (ovForm) {
     ovForm.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const emInput = $('ov-email') as HTMLInputElement | null;
-      const whInput = $('ov-webhook') as HTMLInputElement | null;
+      const emInput = el('ov-email') as HTMLInputElement | null;
+      const whInput = el('ov-webhook') as HTMLInputElement | null;
       const em = emInput ? emInput.value.trim() : '';
       const wh = whInput ? whInput.value.trim() : '';
       const prevOv = addr.forward_email_override || '';
@@ -251,7 +248,7 @@ export function renderForwardBar(): void {
       }
     });
   }
-  const ovClearEmail = $('ov-clear-email');
+  const ovClearEmail = el('ov-clear-email');
   if (ovClearEmail) {
     ovClearEmail.addEventListener('click', async () => {
       const keepEmailOn = emailEnabled && !!(state.settings?.default_forward_email && state.settings.default_forward_email_verified);
@@ -259,7 +256,7 @@ export function renderForwardBar(): void {
       if (updated) toast('Cleared email override');
     });
   }
-  const ovClearWebhook = $('ov-clear-webhook');
+  const ovClearWebhook = el('ov-clear-webhook');
   if (ovClearWebhook) {
     ovClearWebhook.addEventListener('click', async () => {
       const keepWhOn = discordEnabled && !!(state.settings && state.settings.default_forward_webhook_set);

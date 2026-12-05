@@ -23,12 +23,13 @@ The build emits three committed artifacts from readable sources under `src/`:
 ```sh
 pnpm install   # pnpm 10 (see packageManager in package.json), Node 22
 pnpm check     # tsc --noEmit, strict mode
+pnpm test      # node --test (tests compiled by esbuild, no extra deps)
 pnpm build     # esbuild + html-minifier-terser -> ../static/ (deterministic output)
 ```
 
-All `static/` artifacts are committed. CI runs `pnpm check && pnpm build` and then
-`git diff --exit-code -- static/` — if you change anything under `src/`, rebuild and
-commit the artifacts together.
+All `static/` artifacts are committed. CI runs `pnpm check && pnpm test && pnpm build`
+and then `git diff --exit-code -- static/` — if you change anything under `src/`,
+rebuild and commit the artifacts together.
 
 ## Module layout
 
@@ -36,8 +37,10 @@ commit the artifacts together.
 | --- | --- |
 | `types.ts` | API DTOs mirrored from `src/store.rs`, `src/http.rs`, `src/mime.rs` (`Option<T>` → `T \| null`) |
 | `state.ts` | `AppState` + singleton (leaf) |
-| `dom.ts` | `$()` lookup, `esc()` (leaf) |
-| `format.ts` | time/size formatters (leaf) |
+| `dom.ts` | `mustEl()` strict / `el()` nullable lookups, `esc()` (leaf) |
+| `format.ts` | time/size/duration formatters (leaf) |
+| `config.ts` | dynamic-config TTL resolution (`*_ttl_secs` with legacy fallbacks) + labels |
+| `actions.ts` | typed action registry; the only seam between feature modules (leaf) |
 | `toast.ts` | toast + clipboard (leaf) |
 | `password.ts` | address-password modal promise (leaf) |
 | `api.ts` | `api()` fetch wrapper, password header injection, secure download |
@@ -49,30 +52,39 @@ commit the artifacts together.
 | `settings.ts` | forwarding settings modal |
 | `generate.ts` | lookup, generate, permanent-slot modal wiring |
 | `events.ts` | SSE connection, debounced refresh, visibility handling |
-| `main.ts` | entry: init sequence + static wiring |
+| `main.ts` | composition root: wires `actions`, then init sequence + static wiring |
 | `index.html` | readable HTML shell (minified -> `static/index.html`) |
 | `app.css` | readable stylesheet (minified -> `static/app.css`) |
 
-## Import-cycle rule (important)
+## Import architecture (acyclic)
 
-Eight modules form one strongly connected component:
-{api, events, inbox, sidebar, forward, settings, messages, reader}. Its cycles
-include `inbox ↔ sidebar`, `inbox ↔ forward`, `inbox → forward → settings → inbox`,
-`inbox ↔ messages ↔ reader`, `api → events → inbox → api` and
-`events → sidebar → inbox → events`. They are safe under one hard rule, which
-applies to **every export of every module in this SCC** (not just the cycles
-listed above):
+The import graph of `src/*.ts` is a DAG with **zero cycles**. Feature modules
+(`inbox`, `sidebar`, `forward`, `settings`, `messages`, `reader`, `events`) never
+import each other. They depend only on leaves (`state`, `dom`, `format`, `config`,
+`toast`, `password`, `api`, `types`) plus the `actions` registry. `main.ts` is the
+composition root: it imports the feature implementations, fills
+`wireActions({...})` once, then registers DOM handlers and starts `init()`.
 
-- Every export that participates in a cycle **must be a hoisted `function`
-  declaration**. Never a `const` arrow function, never `export default`.
-- Reason: function declarations are initialized during module instantiation, so a
-  cyclic importer always receives a callable binding. A `const` export read before
-  its declaring module finished evaluating throws a TDZ error at page load — and
-  nothing in `tsc` or the bundler reliably catches it.
-- No module may *read* a cross-cycle exported value during evaluation; reads only
-  happen inside function bodies. (Module-private constants are fine.)
-- Leaf modules with no cycles (`state`, `dom`, `format`, `toast`, `password`,
-  `types`) may freely export `const` values.
+`api` also avoids importing the SSE module: `main.ts` installs
+`setSessionExpiredHandler(closeEvents)`, so a 401 can still tear down the stream.
+
+Consequences:
+
+- No hoisted-function/TDZ convention is required; any module may export `const`
+  or arrow values safely.
+- To add a cross-feature call, add a method to `AppActions`, implement it in the
+  owning module, and wire it in `main.ts` — never import another feature module
+  directly.
+- `test/import-graph.test.ts` parses every local import under `src/` and fails on
+  any cycle (or unresolved local import), so `pnpm test` enforces this rule.
+
+## Tests
+
+`pnpm test` compiles `test/*.test.ts` with the existing esbuild dev dependency
+into a temporary directory and runs Node's built-in test runner (`node --test`).
+It covers the import-graph cycle detector, `format.ts` (including `fmtDuration`),
+`dom.ts` (`esc`), and `api.ts` (`passwordForPath`). No test artifacts are written
+into the repository and no new packages are required.
 
 ## Manual smoke-test checklist (after nontrivial rewrites)
 

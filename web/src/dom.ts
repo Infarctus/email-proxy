@@ -1,10 +1,19 @@
 // Leaf module: no imports.
 
-export function $(id: string): HTMLElement {
-  // The original monolith called document.getElementById(...) directly and relied on the
-  // element existing (all IDs come from static/index.html, and the script is defer-loaded).
-  // The cast keeps that exact runtime behavior (a null dereference if an ID ever disappears).
-  return document.getElementById(id) as HTMLElement;
+/** Safe lookup: returns null when the element is absent (dynamic UI regions). */
+export function el(id: string): HTMLElement | null {
+  return document.getElementById(id);
+}
+
+/**
+ * Strict lookup for elements that are guaranteed by the static shell
+ * (`src/index.html`, defer-loaded). Throws a descriptive error instead of the
+ * old null-dereference if an ID ever disappears.
+ */
+export function mustEl(id: string): HTMLElement {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing required element #${id}`);
+  return node;
 }
 
 export function esc(s: unknown): string {

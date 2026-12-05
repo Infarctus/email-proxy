@@ -1,11 +1,10 @@
 import { state } from './state';
-import { $, esc } from './dom';
-import { fmtRemaining, fmtSize, fmtTime } from './format';
+import { el, mustEl, esc } from './dom';
+import { fmtDuration, fmtDurationLong, fmtRemaining, fmtSize, fmtTime } from './format';
 import { toast } from './toast';
 import { api, passwordMode, secureDownload } from './api';
-import { renderMessageList } from './messages';
-import { openInbox } from './inbox';
-import { loadAddresses } from './sidebar';
+import { actions } from './actions';
+import { permanentReadTtlSecs, readTtlSecs } from './config';
 import type { ExtendMessageResponse, HtmlResponse } from './types';
 
 export async function enableRemoteImages(): Promise<void> {
@@ -30,25 +29,23 @@ export async function enableRemoteImages(): Promise<void> {
 }
 
 export function renderReader(): void {
-  const pane = $('reader-pane');
+  const pane = el('reader-pane');
   if (!pane) return;
   const m = state.selectedMsg;
   if (!m) {
     state.renderedMsgId = null;
     state.renderedFrameKey = null;
     const isPerm = state.currentAddress && state.currentAddress.is_permanent;
-    const readHours = state.me
-      ? (isPerm ? state.me.permanent_read_ttl_hours : state.me.read_ttl_hours)
-      : (isPerm ? 24 : 4);
-    pane.innerHTML = `<div class="empty"><strong>Select a message to read</strong><span>Opening a message starts its ${readHours}-hour read countdown.</span></div>`;
+    const readSecs = state.me
+      ? (isPerm ? permanentReadTtlSecs(state.me) : readTtlSecs(state.me))
+      : (isPerm ? 86400 : 4 * 3600);
+    pane.innerHTML = `<div class="empty"><strong>Select a message to read</strong><span>Opening a message starts its ${fmtDurationLong(readSecs)} read countdown.</span></div>`;
     return;
   }
 
   const hasHtml = !!m.html_srcdoc;
   const hasText = !!m.text_body;
-  const extendLabel = m.unread_ttl_secs >= 86400 * 2
-    ? `${Math.round(m.unread_ttl_secs / 86400)}d`
-    : `${Math.round(m.unread_ttl_secs / 3600)}h`;
+  const extendLabel = fmtDuration(m.unread_ttl_secs);
 
   const attsHtml = m.attachments && m.attachments.length
     ? `<div class="attachments"><span style="font-size:12px;color:var(--dim)">Attachments:</span>${m.attachments.map((a) =>
@@ -86,7 +83,7 @@ export function renderReader(): void {
       ${attsHtml}
     `;
 
-  const bodyHost = $('reader-body');
+  const bodyHost = mustEl('reader-body');
   if (hasHtml) {
     const iframe = document.createElement('iframe');
     iframe.id = 'mail-iframe';
@@ -106,27 +103,27 @@ export function renderReader(): void {
   state.renderedMsgId = m.id;
   state.renderedFrameKey = null;
 
-  const htmlBtn = $('mode-html');
-  const textBtn = $('mode-text');
+  const htmlBtn = el('mode-html');
+  const textBtn = el('mode-text');
   if (htmlBtn) htmlBtn.addEventListener('click', () => { state.viewMode = 'html'; updateReaderControlsAndViews(); });
   if (textBtn) textBtn.addEventListener('click', () => { state.viewMode = 'text'; updateReaderControlsAndViews(); });
 
-  const themeBtn = $('theme-toggle-btn');
+  const themeBtn = el('theme-toggle-btn');
   if (themeBtn) themeBtn.addEventListener('click', () => {
     state.mailTheme = state.mailTheme === 'dark' ? 'light' : 'dark';
     updateReaderControlsAndViews();
   });
 
-  const loadRemoteBtn = $('load-remote-btn');
+  const loadRemoteBtn = el('load-remote-btn');
   if (loadRemoteBtn) loadRemoteBtn.addEventListener('click', () => { enableRemoteImages(); });
 
-  const hideRemoteBtn = $('hide-remote-btn');
+  const hideRemoteBtn = el('hide-remote-btn');
   if (hideRemoteBtn) hideRemoteBtn.addEventListener('click', () => {
     state.loadRemoteImages = false;
     updateReaderControlsAndViews();
   });
 
-  const extendMsgBtn = $('extend-msg-btn');
+  const extendMsgBtn = el('extend-msg-btn');
   if (extendMsgBtn) extendMsgBtn.addEventListener('click', async () => {
     (extendMsgBtn as HTMLButtonElement).disabled = true;
     try {
@@ -134,9 +131,9 @@ export function renderReader(): void {
       m.expires_at = res.expires_at;
       const idx = state.messages.findIndex((item) => item.id === m.id);
       if (idx !== -1) state.messages[idx].expires_at = res.expires_at;
-      const badge = $('reader-expires-badge');
+      const badge = el('reader-expires-badge');
       if (badge) badge.textContent = `expires in ${fmtRemaining(res.expires_at)}`;
-      renderMessageList();
+      actions.renderMessageList();
       toast(`Extended message — ${fmtRemaining(res.expires_at)} left`);
     } catch (err) {
       toast((err as Error).message, true);
@@ -145,7 +142,7 @@ export function renderReader(): void {
     }
   });
 
-  $('del-msg-btn').addEventListener('click', async () => {
+  mustEl('del-msg-btn').addEventListener('click', async () => {
     try {
       await api(`/api/messages/${encodeURIComponent(m.id)}`, { method: 'DELETE' });
       state.msgSeq += 1;
@@ -155,7 +152,7 @@ export function renderReader(): void {
       state.renderedMsgId = null;
       state.renderedFrameKey = null;
       renderReader();
-      await Promise.all([openInbox(state.currentLocalPart!), loadAddresses()]);
+      await Promise.all([actions.openInbox(state.currentLocalPart!), actions.loadAddresses()]);
     } catch (err) { toast((err as Error).message, true); }
   });
 
@@ -178,25 +175,25 @@ export function updateReaderControlsAndViews(): void {
   const hasHtml = !!m.html_srcdoc;
   const showHtml = state.viewMode === 'html' && hasHtml;
 
-  const htmlBtn = $('mode-html');
-  const textBtn = $('mode-text');
+  const htmlBtn = el('mode-html');
+  const textBtn = el('mode-text');
   if (htmlBtn) htmlBtn.classList.toggle('primary', showHtml);
   if (textBtn) textBtn.classList.toggle('primary', !showHtml);
 
-  const themeBtn = $('theme-toggle-btn');
+  const themeBtn = el('theme-toggle-btn');
   if (themeBtn) {
     themeBtn.hidden = !showHtml;
     themeBtn.textContent = state.mailTheme === 'dark' ? 'Light paper' : 'Dark mail';
   }
 
-  const banner = $('remote-banner');
+  const banner = el('remote-banner');
   if (banner) banner.hidden = !(showHtml && m.blocked_remote_images && !state.loadRemoteImages);
 
-  const hideRemoteBtn = $('hide-remote-btn');
+  const hideRemoteBtn = el('hide-remote-btn');
   if (hideRemoteBtn) hideRemoteBtn.hidden = !(showHtml && m.blocked_remote_images && state.loadRemoteImages);
 
-  const iframe = $('mail-iframe') as HTMLIFrameElement | null;
-  const pre = $('mail-pre');
+  const iframe = el('mail-iframe') as HTMLIFrameElement | null;
+  const pre = el('mail-pre');
   if (iframe) {
     iframe.hidden = !showHtml;
     iframe.classList.toggle('light', state.mailTheme === 'light');

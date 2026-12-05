@@ -1,11 +1,30 @@
 import { state } from './state';
 import { toast } from './toast';
+import { setSessionExpiredHandler } from './api';
+import { wireActions } from './actions';
 import { loadMe, openInbox } from './inbox';
 import { loadAddresses, renderSidebar } from './sidebar';
-import { loadSettings, initSettingsModal } from './settings';
+import { loadSettings, initSettingsModal, openSettingsModal } from './settings';
 import { initTopControls } from './generate';
-import { connectEvents, initVisibilityWatcher } from './events';
+import { closeEvents, connectEvents, initVisibilityWatcher } from './events';
 import { renderMessageList } from './messages';
+import { renderReader } from './reader';
+import { renderForwardBar } from './forward';
+
+// Dependency-inversion root: feature modules only import the `actions` leaf, so
+// the static import graph stays acyclic. Wire everything before registering any
+// event handlers or starting init().
+wireActions({
+  openInbox,
+  loadAddresses,
+  renderSidebar,
+  renderMessageList,
+  renderReader,
+  renderForwardBar,
+  connectEvents,
+  openSettingsModal,
+});
+setSessionExpiredHandler(closeEvents);
 
 initSettingsModal();
 initTopControls();

@@ -1,28 +1,27 @@
 import { state } from './state';
-import { $ } from './dom';
+import { mustEl } from './dom';
 import { toast, copyText } from './toast';
 import { api, passwordMode } from './api';
 import { askPassword } from './password';
-import { openInbox } from './inbox';
-import { loadAddresses } from './sidebar';
+import { actions } from './actions';
 import type { AddressView, CreatePermanentRequest, GenerateRequest } from './types';
 
 // Wires the static top-bar controls: inbox lookup, random address generation and the
 // permanent-slot modal. Called once from main.ts at script start (same timing the
 // monolith had: everything registers before init() finishes awaiting).
 export function initTopControls(): void {
-  $('lookup-form').addEventListener('submit', (e) => {
+  mustEl('lookup-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    const val = ($('lookup-input') as HTMLInputElement).value.trim();
-    if (val) openInbox(val);
+    const val = (mustEl('lookup-input') as HTMLInputElement).value.trim();
+    if (val) actions.openInbox(val);
   });
 
-  $('gen-btn').addEventListener('click', async () => {
-    const btn = $('gen-btn') as HTMLButtonElement;
+  mustEl('gen-btn').addEventListener('click', async () => {
+    const btn = mustEl('gen-btn') as HTMLButtonElement;
     btn.disabled = true;
     try {
-      const format = ($('gen-format') as HTMLSelectElement).value;
-      const lock = ($('gen-lock') as HTMLInputElement).checked;
+      const format = (mustEl('gen-format') as HTMLSelectElement).value;
+      const lock = (mustEl('gen-lock') as HTMLInputElement).checked;
       const payload: GenerateRequest = { format, lock };
       let chosenPw: string | null = null;
       if (lock && passwordMode()) {
@@ -41,8 +40,8 @@ export function initTopControls(): void {
       });
       if (chosenPw) state.addrPasswords.set(addr.local_part, chosenPw);
       await copyText(addr.email);
-      await loadAddresses();
-      await openInbox(addr.local_part);
+      await actions.loadAddresses();
+      await actions.openInbox(addr.local_part);
     } catch (err) {
       toast((err as Error).message, true);
     } finally {
@@ -50,29 +49,29 @@ export function initTopControls(): void {
     }
   });
 
-  $('open-perm-modal-btn').addEventListener('click', () => {
-    ($('perm-custom') as HTMLInputElement).value = '';
-    ($('perm-modal') as HTMLDialogElement).showModal();
+  mustEl('open-perm-modal-btn').addEventListener('click', () => {
+    (mustEl('perm-custom') as HTMLInputElement).value = '';
+    (mustEl('perm-modal') as HTMLDialogElement).showModal();
   });
-  $('close-perm-btn').addEventListener('click', () => ($('perm-modal') as HTMLDialogElement).close());
-  $('cancel-perm-btn').addEventListener('click', () => ($('perm-modal') as HTMLDialogElement).close());
+  mustEl('close-perm-btn').addEventListener('click', () => (mustEl('perm-modal') as HTMLDialogElement).close());
+  mustEl('cancel-perm-btn').addEventListener('click', () => (mustEl('perm-modal') as HTMLDialogElement).close());
 
-  $('perm-form').addEventListener('submit', async (e) => {
+  mustEl('perm-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const btn = $('create-perm-btn') as HTMLButtonElement;
+    const btn = mustEl('create-perm-btn') as HTMLButtonElement;
     btn.disabled = true;
     try {
-      const local_part = ($('perm-custom') as HTMLInputElement).value.trim();
-      const format = ($('perm-format') as HTMLSelectElement).value;
+      const local_part = (mustEl('perm-custom') as HTMLInputElement).value.trim();
+      const format = (mustEl('perm-format') as HTMLSelectElement).value;
       const payload: CreatePermanentRequest = { local_part: local_part || null, format };
       const addr = await api<AddressView>('/api/permanent', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      ($('perm-modal') as HTMLDialogElement).close();
+      (mustEl('perm-modal') as HTMLDialogElement).close();
       await copyText(addr.email);
-      await loadAddresses();
-      await openInbox(addr.local_part);
+      await actions.loadAddresses();
+      await actions.openInbox(addr.local_part);
     } catch (err) { toast((err as Error).message, true); }
     finally { btn.disabled = false; }
   });

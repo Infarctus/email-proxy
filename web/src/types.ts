@@ -16,6 +16,14 @@ export interface Me {
   email_forwarding_enabled: boolean;
   discord_forwarding_enabled: boolean;
   smtp_relay_configured: boolean;
+  /** Second-precision overrides (newer servers); fall back to the hour/day fields above. */
+  unread_ttl_secs?: number;
+  read_ttl_secs?: number;
+  permanent_unread_ttl_secs?: number;
+  permanent_read_ttl_secs?: number;
+  lock_duration_secs?: number;
+  max_lock_horizon_secs?: number;
+  tombstone_ttl_secs?: number;
 }
 
 export interface UserSettings {

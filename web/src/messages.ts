@@ -1,24 +1,23 @@
 import { state } from './state';
-import { $, esc } from './dom';
+import { el, esc } from './dom';
 import { fmtRemaining, fmtTime } from './format';
 import { toast } from './toast';
 import { api } from './api';
-import { renderReader } from './reader';
-import { loadAddresses } from './sidebar';
+import { actions } from './actions';
 import type { MessageDetail } from './types';
 
 export function renderMessageList(): void {
-  const el = $('msg-list');
-  if (!el || !state.currentAddress) return;
+  const listEl = el('msg-list');
+  if (!listEl || !state.currentAddress) return;
   const addr = state.currentAddress;
   if (!state.messages.length) {
     const noStore = (addr.forward_email_enabled || addr.forward_webhook_enabled) && !addr.forward_keep_copy;
-    el.innerHTML = noStore
+    listEl.innerHTML = noStore
       ? `<div class="empty"><strong>Forward &amp; delete (no copy)</strong><span>Incoming mail to <code>${esc(addr.email)}</code> is forwarded without storing locally.</span></div>`
       : `<div class="empty"><strong>Waiting for mail…</strong><span>Send an email to <code>${esc(addr.email)}</code> and it will appear here automatically.</span></div>`;
     return;
   }
-  el.innerHTML = state.messages.map((m) => {
+  listEl.innerHTML = state.messages.map((m) => {
     const unread = !m.first_read_at;
     const active = m.id === state.selectedMsgId;
     return `
@@ -37,7 +36,7 @@ export function renderMessageList(): void {
       `;
   }).join('');
 
-  el.querySelectorAll('.msg-item').forEach((item) => {
+  listEl.querySelectorAll('.msg-item').forEach((item) => {
     item.addEventListener('click', () => openMessage((item as HTMLElement).dataset.id as string));
   });
 }
@@ -61,8 +60,8 @@ export async function openMessage(msgId: string): Promise<void> {
       state.messages[idx].expires_at = detail.expires_at;
     }
     renderMessageList();
-    renderReader();
-    loadAddresses();
+    actions.renderReader();
+    actions.loadAddresses();
   } catch (err) {
     if (seq !== state.msgSeq || state.currentLocalPart !== startLocalPart) return;
     toast((err as Error).message, true);

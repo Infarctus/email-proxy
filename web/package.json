@@ -6,6 +6,7 @@
   "packageManager": "pnpm@10.15.0",
   "scripts": {
     "check": "tsc --noEmit",
+    "test": "node test/run.mjs",
     "build": "node build.mjs"
   },
   "devDependencies": {

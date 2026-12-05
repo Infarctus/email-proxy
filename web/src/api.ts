@@ -1,6 +1,14 @@
 import { state } from './state';
-import { closeEvents } from './events';
 import { toast } from './toast';
+
+// Dependency inversion: the SSE owner (`events.ts`) registers this once via
+// `main.ts`, so `api` never has to import the event stream (which would recreate
+// the old api → events → inbox → api cycle).
+let onSessionExpired: (() => void) | null = null;
+
+export function setSessionExpiredHandler(fn: () => void): void {
+  onSessionExpired = fn;
+}
 
 export function passwordMode(): boolean {
   return !!(state.me && state.me.auth_mode === 'none');
@@ -28,7 +36,7 @@ export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
       : { ...passwordForPath(path), ...(headers as Record<string, string> | undefined) },
   });
   if (res.type === 'opaqueredirect' || res.status === 401) {
-    closeEvents();
+    onSessionExpired?.();
     location.reload();
     throw new Error('Session expired — redirecting to login');
   }

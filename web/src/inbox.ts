@@ -1,39 +1,46 @@
 import { state } from './state';
-import { $, esc } from './dom';
-import { fmtRemaining } from './format';
+import { el, mustEl, esc } from './dom';
+import { fmtDuration, fmtRemaining } from './format';
 import { toast, copyText } from './toast';
 import { api, passwordMode } from './api';
 import { askPassword } from './password';
-import { loadAddresses, renderSidebar } from './sidebar';
-import { renderMessageList } from './messages';
-import { renderReader } from './reader';
-import { renderForwardBar } from './forward';
-import { connectEvents } from './events';
+import { actions } from './actions';
+import {
+  lockLabel,
+  lockLongLabel,
+  maxLockLabel,
+  maxLockLongLabel,
+  permanentReadTtlSecs,
+  permanentUnreadTtlSecs,
+  readTtlSecs,
+  tombstoneLongLabel,
+  unreadTtlSecs,
+} from './config';
 import type { AddressView, ExtendAddressResponse, InboxResponse, Me } from './types';
 
-// Private to this module — deliberately NOT exported (cross-cycle exports must be functions).
+// Private to this module.
 const PW_GATE_ERRORS = new Set(['Password required', 'Incorrect password']);
 
 export async function loadMe(): Promise<void> {
   state.me = await api<Me>('/api/me');
   const me = state.me as Me;
-  $('user-name').textContent = me.name;
-  $('domain-suffix').textContent = me.domain;
-  $('perm-domain-suffix').textContent = me.domain;
+  mustEl('user-name').textContent = me.name;
+  mustEl('domain-suffix').textContent = me.domain;
+  mustEl('perm-domain-suffix').textContent = me.domain;
   document.querySelectorAll('.js-domain').forEach((el) => { el.textContent = me.domain; });
-  document.querySelectorAll('.js-lock-days').forEach((el) => { el.textContent = String(me.lock_days); });
+  document.querySelectorAll('.js-lock-days').forEach((node) => { node.textContent = lockLabel(me); });
   document.querySelectorAll('.js-perm-max').forEach((el) => { el.textContent = String(me.permanent_slots_max); });
-  document.querySelectorAll('.js-perm-unread').forEach((el) => { el.textContent = String(me.permanent_unread_ttl_days); });
-  document.querySelectorAll('.js-perm-read').forEach((el) => { el.textContent = String(me.permanent_read_ttl_hours); });
-  document.querySelectorAll('.js-temp-unread').forEach((el) => { el.textContent = String(me.unread_ttl_hours); });
-  document.querySelectorAll('.js-temp-read').forEach((el) => { el.textContent = String(me.read_ttl_hours); });
-  const intro = $('intro-title');
+  document.querySelectorAll('.js-perm-unread').forEach((node) => { node.textContent = fmtDuration(permanentUnreadTtlSecs(me)); });
+  document.querySelectorAll('.js-perm-read').forEach((node) => { node.textContent = fmtDuration(permanentReadTtlSecs(me)); });
+  document.querySelectorAll('.js-temp-unread').forEach((node) => { node.textContent = fmtDuration(unreadTtlSecs(me)); });
+  document.querySelectorAll('.js-temp-read').forEach((node) => { node.textContent = fmtDuration(readTtlSecs(me)); });
+  const intro = el('intro-title');
   if (intro && me.auth_mode === 'none') {
     intro.textContent = 'Open any inbox or generate a random address. Locking an address protects its mail behind a password.';
   }
   const anyFwd = me.email_forwarding_enabled || me.discord_forwarding_enabled;
-  $('open-settings-btn').hidden = !anyFwd;
-  const introFwd = $('intro-forwarding-hint');
+  mustEl('open-settings-btn').hidden = !anyFwd;
+  const introFwd = el('intro-forwarding-hint');
   if (introFwd) introFwd.hidden = !anyFwd;
 }
 
@@ -112,25 +119,25 @@ export async function openInbox(rawInput: string, silent = false, forceHeaderReb
     }
 
     history.replaceState(null, '', `#${encodeURIComponent(state.currentLocalPart)}`);
-    renderSidebar();
+    actions.renderSidebar();
 
     const nextSig = addressHeaderSig(state.currentAddress, state.messages.length);
-    if (switched || !$('inbox-header')) {
+    if (switched || !el('inbox-header')) {
       renderInboxShell();
     } else {
       if (forceHeaderRebuild || prevSig !== nextSig) {
         renderInboxHeader();
-        renderForwardBar();
+        actions.renderForwardBar();
       }
-      const countEl = $('inbox-msg-count');
+      const countEl = el('inbox-msg-count');
       if (countEl) {
         countEl.textContent = `${state.messages.length} message${state.messages.length === 1 ? '' : 's'}`;
       }
-      renderMessageList();
-      if (selectedVanished) renderReader();
+      actions.renderMessageList();
+      if (selectedVanished) actions.renderReader();
     }
 
-    if (switched) connectEvents();
+    if (switched) actions.connectEvents();
   } catch (err) {
     if (seq !== state.inboxSeq) return;
     if (!silent) toast((err as Error).message, true);
@@ -138,7 +145,7 @@ export async function openInbox(rawInput: string, silent = false, forceHeaderReb
 }
 
 export function renderInboxShell(): void {
-  const main = $('main-pane');
+  const main = mustEl('main-pane');
   main.innerHTML = `
       <div class="inbox-header" id="inbox-header"></div>
       <div id="forward-bar-host"></div>
@@ -148,13 +155,13 @@ export function renderInboxShell(): void {
       </div>
     `;
   renderInboxHeader();
-  renderForwardBar();
-  renderMessageList();
-  renderReader();
+  actions.renderForwardBar();
+  actions.renderMessageList();
+  actions.renderReader();
 }
 
 export function renderInboxHeader(): void {
-  const header = $('inbox-header');
+  const header = el('inbox-header');
   const addr = state.currentAddress;
   if (!header || !addr) return;
 
@@ -166,21 +173,21 @@ export function renderInboxHeader(): void {
   const fwdActive = (emailFeature && addr.forward_email_enabled) || (discordFeature && addr.forward_webhook_enabled);
   const noStore = fwdActive && !addr.forward_keep_copy;
   const statusBadge = addr.is_permanent
-    ? `<span class="badge perm">Permanent · ${noStore ? 'Forward & delete (no copy)' : `${state.me!.permanent_unread_ttl_days}d unread / ${state.me!.permanent_read_ttl_hours}h read`}</span>`
+    ? `<span class="badge perm">Permanent · ${noStore ? 'Forward & delete (no copy)' : `${fmtDuration(permanentUnreadTtlSecs(state.me!))} unread / ${fmtDuration(permanentReadTtlSecs(state.me!))} read`}</span>`
     : addr.locked
       ? `<span class="badge locked">Locked · ${fmtRemaining(addr.locked_until)} left${noStore ? ' · No copy' : ''}</span>`
       : `<span class="badge">Unlocked catch-all</span>`;
 
-  const actions = addr.is_permanent
+  const headerActions = addr.is_permanent
     ? `<button type="button" class="danger" id="delete-addr-btn">Release slot</button>`
     : addr.locked
       ? `
           ${canPromote ? `<button type="button" id="promote-btn" title="Move to one of your ${maxPerm} permanent slots">Make permanent</button>` : ''}
-          <button type="button" id="extend-btn" title="Refresh lock back to ${state.me!.max_lock_days} days from now">Extend to ${state.me!.max_lock_days}d</button>
+          <button type="button" id="extend-btn" title="Refresh lock back to ${maxLockLongLabel(state.me!)} from now">Extend to ${maxLockLabel(state.me!)}</button>
           <button type="button" class="danger" id="delete-addr-btn">Delete address</button>
         `
       : `
-          <button type="button" class="primary" id="lock-btn">Lock for ${state.me!.lock_days} days</button>
+          <button type="button" class="primary" id="lock-btn">Lock for ${lockLabel(state.me!)}</button>
         `;
 
   header.innerHTML = `
@@ -197,14 +204,14 @@ export function renderInboxHeader(): void {
       </div>
       <div class="inbox-actions">
         <button type="button" id="refresh-btn">Refresh</button>
-        ${actions}
+        ${headerActions}
       </div>
     `;
 
-  $('copy-current-btn').addEventListener('click', () => copyText(addr.email));
-  $('refresh-btn').addEventListener('click', () => { openInbox(addr.local_part, false, true); loadAddresses(); });
+  mustEl('copy-current-btn').addEventListener('click', () => copyText(addr.email));
+  mustEl('refresh-btn').addEventListener('click', () => { openInbox(addr.local_part, false, true); actions.loadAddresses(); });
 
-  const lockBtn = $('lock-btn');
+  const lockBtn = el('lock-btn');
   if (lockBtn) {
     lockBtn.addEventListener('click', async () => {
       try {
@@ -222,39 +229,39 @@ export function renderInboxHeader(): void {
         await api(`/api/addresses/${encodeURIComponent(addr.local_part)}/lock`, { method: 'POST', ...(body ? { body } : {}) });
         toast(passwordMode()
           ? `Locked ${addr.email} — protected by your password`
-          : `Locked ${addr.email} for ${state.me!.lock_days} days`);
-        await Promise.all([openInbox(addr.local_part, false, true), loadAddresses()]);
+          : `Locked ${addr.email} for ${lockLongLabel(state.me!)}`);
+        await Promise.all([openInbox(addr.local_part, false, true), actions.loadAddresses()]);
       } catch (err) { toast((err as Error).message, true); }
     });
   }
 
-  const promoteBtn = $('promote-btn');
+  const promoteBtn = el('promote-btn');
   if (promoteBtn) {
     promoteBtn.addEventListener('click', async () => {
       try {
         await api(`/api/addresses/${encodeURIComponent(addr.local_part)}/promote`, { method: 'POST' });
         toast(`Promoted ${addr.email} to a permanent slot`);
-        await Promise.all([openInbox(addr.local_part, false, true), loadAddresses()]);
+        await Promise.all([openInbox(addr.local_part, false, true), actions.loadAddresses()]);
       } catch (err) { toast((err as Error).message, true); }
     });
   }
 
-  const extendBtn = $('extend-btn');
+  const extendBtn = el('extend-btn');
   if (extendBtn) {
     extendBtn.addEventListener('click', async () => {
       try {
         const updated = await api<ExtendAddressResponse>(`/api/addresses/${encodeURIComponent(addr.local_part)}/extend`, { method: 'POST' });
         toast(`Extended lock — ${fmtRemaining(updated.locked_until)} left`);
-        await Promise.all([openInbox(addr.local_part, false, true), loadAddresses()]);
+        await Promise.all([openInbox(addr.local_part, false, true), actions.loadAddresses()]);
       } catch (err) { toast((err as Error).message, true); }
     });
   }
 
-  const delBtn = $('delete-addr-btn');
+  const delBtn = el('delete-addr-btn');
   if (delBtn) {
     delBtn.addEventListener('click', async () => {
       const promptMsg = addr.is_permanent
-        ? `Release permanent slot ${addr.email} and delete all stored messages inside it? (It will enter a 90-day cooldown so other users cannot claim it.)`
+        ? `Release permanent slot ${addr.email} and delete all stored messages inside it? (It will enter a cooldown of ${tombstoneLongLabel(state.me!)} so other users cannot claim it.)`
         : `Delete ${addr.email} and all messages inside it?`;
       if (!confirm(promptMsg)) return;
       try {
@@ -270,10 +277,10 @@ export function renderInboxHeader(): void {
         state.renderedMsgId = null;
         state.renderedFrameKey = null;
         history.replaceState(null, '', '#');
-        connectEvents();
-        await loadAddresses();
+        actions.connectEvents();
+        await actions.loadAddresses();
         if (delSeq === state.inboxSeq) {
-          $('main-pane').innerHTML = '<div class="empty"><strong>Address deleted.</strong><span>Open or create another address above.</span></div>';
+          mustEl('main-pane').innerHTML = '<div class="empty"><strong>Address deleted.</strong><span>Open or create another address above.</span></div>';
         }
       } catch (err) { toast((err as Error).message, true); }
     });
