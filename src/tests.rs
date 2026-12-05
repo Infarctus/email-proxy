@@ -25,11 +25,11 @@ fn init_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn test_config(dir: &TempDir) -> Arc<Config> {
+pub(crate) fn test_config(dir: &TempDir) -> Arc<Config> {
     test_config_with_auth(dir, AuthConfig::default())
 }
 
-fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Config> {
+pub(crate) fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Config> {
     init_crypto();
     let cfg = Config {
         mail_domain: "example.org".to_string(),
@@ -3036,7 +3036,7 @@ fn storage_stats_counters_never_drift() {
     let t0 = 1_700_000_000;
     let raw = sample_raw_mail("Stats", "<p>counters</p>");
     let check = |store: &Store| {
-        let stats = store.storage_stats().unwrap();
+        let stats = store.storage_totals().unwrap();
         let truth = store.table_message_totals();
         assert_eq!(stats, truth, "storage_stats must match the message table");
     };
@@ -3104,7 +3104,7 @@ fn storage_stats_counters_never_drift() {
     let stats = store.sweep(t0 + 30 * 24 * 3600, 0, true).unwrap();
     assert!(stats.expired_messages >= 2);
     check(&store);
-    assert_eq!(store.storage_stats().unwrap(), (0, 0));
+    assert_eq!(store.storage_totals().unwrap(), (0, 0));
 
     // Sanity: the evicted message id is not the one we later deleted
     assert_ne!(third, "");

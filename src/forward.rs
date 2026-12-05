@@ -13,6 +13,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::config::{Config, SmtpRelayConfig};
+use crate::metrics::Metrics;
 use crate::mime::{self, ForwardParts};
 use crate::store::{QuotaGuard, Store};
 
@@ -140,10 +141,16 @@ pub struct Forwarder {
     /// Bounds concurrent background verification emails.
     verify_slots: Arc<Semaphore>,
     user_rate: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    metrics: Metrics,
 }
 
 impl Forwarder {
+    #[cfg(test)]
     pub fn new(config: Arc<Config>) -> Self {
+        Self::with_metrics(config, Metrics::new())
+    }
+
+    pub fn with_metrics(config: Arc<Config>, metrics: Metrics) -> Self {
         let http_client = reqwest::Client::builder()
             .https_only(true)
             .redirect(Policy::none())
@@ -189,6 +196,7 @@ impl Forwarder {
             bg_slots: Arc::new(Semaphore::new(bg_slots)),
             verify_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFY_EMAILS)),
             user_rate: Arc::new(Mutex::new(HashMap::new())),
+            metrics,
         }
     }
 
@@ -205,6 +213,18 @@ impl Forwarder {
 
     pub fn is_relay_configured(&self) -> bool {
         self.config.enable_email_forwarding && self.smtp_transport.is_some()
+    }
+
+    /// Count an attempted-but-failed forward on every enabled channel.
+    fn record_forward_failure(&self, email_enabled: bool, discord_enabled: bool) {
+        if email_enabled {
+            self.metrics.forward_attempted(true);
+            self.metrics.forward_failed(true);
+        }
+        if discord_enabled {
+            self.metrics.forward_attempted(false);
+            self.metrics.forward_failed(false);
+        }
     }
 
     fn check_user_rate(&self, user_id: &str) -> bool {
@@ -258,6 +278,7 @@ impl Forwarder {
         }
 
         if mime::has_forwarded_loop_header(&raw) {
+            self.record_forward_failure(forward_email_enabled, forward_webhook_enabled);
             return ForwardOutcome {
                 all_succeeded: false,
                 error: Some(
@@ -267,6 +288,7 @@ impl Forwarder {
         }
 
         if raw.len() > self.config.max_forward_bytes {
+            self.record_forward_failure(forward_email_enabled, forward_webhook_enabled);
             return ForwardOutcome {
                 all_succeeded: false,
                 error: Some(format!(
@@ -278,6 +300,7 @@ impl Forwarder {
         }
 
         if !self.check_user_rate(owner_id) {
+            self.record_forward_failure(forward_email_enabled, forward_webhook_enabled);
             return ForwardOutcome {
                 all_succeeded: false,
                 error: Some("Per-minute forwarding rate limit exceeded".to_string()),
@@ -294,6 +317,7 @@ impl Forwarder {
         {
             Ok(Ok(p)) => p,
             _ => {
+                self.record_forward_failure(forward_email_enabled, forward_webhook_enabled);
                 return ForwardOutcome {
                     all_succeeded: false,
                     error: Some("Forwarding memory budget busy; retry later".to_string()),
@@ -312,6 +336,7 @@ impl Forwarder {
         {
             Ok(p) => p,
             Err(_) => {
+                self.record_forward_failure(forward_email_enabled, forward_webhook_enabled);
                 return ForwardOutcome {
                     all_succeeded: false,
                     error: Some("Failed to parse message for forwarding".to_string()),
@@ -319,15 +344,26 @@ impl Forwarder {
             }
         };
 
+        if forward_email_enabled {
+            self.metrics.forward_attempted(true);
+        }
+        if forward_webhook_enabled {
+            self.metrics.forward_attempted(false);
+        }
+
         let mut errors: Vec<String> = Vec::new();
+        let mut email_failed = false;
+        let mut discord_failed = false;
 
         // 1. Email forwarding (atomic quota reservation before network I/O + refund on error)
         if forward_email_enabled {
             match forward_email_target {
                 None => {
+                    email_failed = true;
                     errors.push("Email forward enabled but no destination email set".to_string())
                 }
                 Some(_) if self.smtp_transport.is_none() => {
+                    email_failed = true;
                     errors.push(
                         "Email: SMTP relay is not configured (set SMTP_RELAY_HOST)".to_string(),
                     );
@@ -360,16 +396,19 @@ impl Forwarder {
                                         Ok(()) => guard.disarm(),
                                         Err(e) => {
                                             guard.refund_now().await;
+                                            email_failed = true;
                                             errors.push(format!("Email: {e}"));
                                         }
                                     }
                                 }
                                 Ok(Ok(None)) => {
+                                    email_failed = true;
                                     errors.push(
                                         "Daily outbound email relay quota reached".to_string(),
                                     );
                                 }
                                 _ => {
+                                    email_failed = true;
                                     errors.push(
                                         "Email: failed to verify daily relay quota".to_string(),
                                     );
@@ -377,9 +416,11 @@ impl Forwarder {
                             }
                         }
                         Ok(Ok(false)) => {
+                            email_failed = true;
                             errors.push("Email: destination email is not confirmed".to_string());
                         }
                         _ => {
+                            email_failed = true;
                             errors.push("Email: failed to check confirmation status".to_string());
                         }
                     }
@@ -390,15 +431,34 @@ impl Forwarder {
         // 2. Discord webhook forwarding
         if forward_webhook_enabled {
             match forward_webhook_target {
-                None => errors.push("Discord forward enabled but no webhook set".to_string()),
+                None => {
+                    discord_failed = true;
+                    errors.push("Discord forward enabled but no webhook set".to_string());
+                }
                 Some(url) => {
                     if let Err(e) = self
                         .send_discord_webhook(url, envelope_to, is_permanent, no_store, &parts)
                         .await
                     {
+                        discord_failed = true;
                         errors.push(format!("Discord: {e}"));
                     }
                 }
+            }
+        }
+
+        if forward_email_enabled {
+            if email_failed {
+                self.metrics.forward_failed(true);
+            } else {
+                self.metrics.forward_succeeded(true);
+            }
+        }
+        if forward_webhook_enabled {
+            if discord_failed {
+                self.metrics.forward_failed(false);
+            } else {
+                self.metrics.forward_succeeded(false);
             }
         }
 

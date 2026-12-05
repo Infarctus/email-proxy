@@ -22,6 +22,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::config::{AuthMode, Config, is_valid_user_id};
 use crate::forward::{Forwarder, html_escape};
+use crate::metrics::Metrics;
 use crate::mime::sanitize_filename;
 use crate::store::{
     AddressView, ForwardingPatch, MessageDetail, MessageSummary, QuotaGuard, RawBlob, Store,
@@ -58,18 +59,38 @@ pub struct AppState {
     pub forwarder: Forwarder,
     pub events_tx: broadcast::Sender<MailEvent>,
     pub smtp_alive: Arc<AtomicBool>,
+    pub metrics: Metrics,
     pub sse_counts: Arc<Mutex<HashMap<String, usize>>>,
     pub test_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     pub password_sem: Arc<Semaphore>,
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn new(
         config: Arc<Config>,
         store: Store,
         forwarder: Forwarder,
         events_tx: broadcast::Sender<MailEvent>,
         smtp_alive: Arc<AtomicBool>,
+    ) -> Self {
+        Self::with_metrics(
+            config,
+            store,
+            forwarder,
+            events_tx,
+            smtp_alive,
+            Metrics::new(),
+        )
+    }
+
+    pub fn with_metrics(
+        config: Arc<Config>,
+        store: Store,
+        forwarder: Forwarder,
+        events_tx: broadcast::Sender<MailEvent>,
+        smtp_alive: Arc<AtomicBool>,
+        metrics: Metrics,
     ) -> Self {
         let password_sem = Arc::new(Semaphore::new(config.max_password_concurrency));
         Self {
@@ -78,6 +99,7 @@ impl AppState {
             forwarder,
             events_tx,
             smtp_alive,
+            metrics,
             sse_counts: Arc::new(Mutex::new(HashMap::new())),
             test_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             password_sem,
@@ -87,11 +109,13 @@ impl AppState {
 
 struct SseGuard {
     counts: Arc<Mutex<HashMap<String, usize>>>,
+    metrics: Metrics,
     user_id: String,
 }
 
 impl Drop for SseGuard {
     fn drop(&mut self) {
+        self.metrics.sse_stream_closed();
         let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = map.get_mut(&self.user_id) {
             if *c <= 1 {
@@ -391,6 +415,7 @@ pub fn router(state: AppState) -> Router {
 
     let mut r = Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/app.css", get(app_css))
@@ -442,11 +467,56 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
-    if state.smtp_alive.load(Ordering::Relaxed) {
-        (StatusCode::OK, "ok").into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "smtp down").into_response()
+    if !state.smtp_alive.load(Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "smtp down").into_response();
     }
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.health_check()).await {
+        Ok(Ok(())) => (StatusCode::OK, "ok").into_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "Health check failed: database error");
+            (StatusCode::SERVICE_UNAVAILABLE, "db error").into_response()
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "Health check failed: database worker error");
+            (StatusCode::SERVICE_UNAVAILABLE, "db error").into_response()
+        }
+    }
+}
+
+async fn metrics(State(state): State<AppState>, _user: AuthenticatedUser) -> Response {
+    let store = state.store.clone();
+    let totals = tokio::task::spawn_blocking(move || {
+        store.health_check()?;
+        store.storage_totals()
+    })
+    .await;
+    let (storage_msgs, storage_bytes) = match totals {
+        Ok(Ok(totals)) => totals,
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "Metrics scrape failed: database error");
+            return (StatusCode::SERVICE_UNAVAILABLE, "db error").into_response();
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "Metrics scrape failed: database worker error");
+            return (StatusCode::SERVICE_UNAVAILABLE, "db error").into_response();
+        }
+    };
+    let smtp_up = state.smtp_alive.load(Ordering::Relaxed);
+    let body = state
+        .metrics
+        .render_prometheus(smtp_up, storage_msgs, storage_bytes);
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp
 }
 
 async fn index(_user: AuthenticatedUser) -> Response {
@@ -1025,8 +1095,10 @@ async fn sse_events(
     }
     let guard = SseGuard {
         counts: state.sse_counts.clone(),
+        metrics: state.metrics.clone(),
         user_id: user.id.clone(),
     };
+    state.metrics.sse_stream_opened();
 
     let watched_lp = query
         .address

@@ -22,6 +22,7 @@ use tokio_rustls::server::TlsStream;
 use crate::config::Config;
 use crate::forward::Forwarder;
 use crate::http::{MailEvent, MailEventKind};
+use crate::metrics::Metrics;
 use crate::mime;
 use crate::store::{DeliveryPlan, Store, StoreError};
 
@@ -159,12 +160,14 @@ impl RateTracker {
 
 struct ConnGuard {
     tracker: Arc<Mutex<RateTracker>>,
+    metrics: Metrics,
     ip: IpAddr,
     _global_permit: OwnedSemaphorePermit,
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
+        self.metrics.smtp_connection_closed();
         self.tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -217,6 +220,7 @@ impl AsyncWrite for SmtpStream {
     }
 }
 
+#[cfg(test)]
 pub async fn serve(
     listener: TcpListener,
     config: Arc<Config>,
@@ -224,6 +228,28 @@ pub async fn serve(
     tls: SharedTls,
     events_tx: broadcast::Sender<MailEvent>,
     forwarder: Forwarder,
+) -> std::io::Result<()> {
+    serve_with_metrics(
+        listener,
+        config,
+        store,
+        tls,
+        events_tx,
+        forwarder,
+        Metrics::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_metrics(
+    listener: TcpListener,
+    config: Arc<Config>,
+    store: Store,
+    tls: SharedTls,
+    events_tx: broadcast::Sender<MailEvent>,
+    forwarder: Forwarder,
+    metrics: Metrics,
 ) -> std::io::Result<()> {
     let tracker = Arc::new(Mutex::new(RateTracker::default()));
     let global_conns = Arc::new(Semaphore::new(config.max_smtp_conns_global));
@@ -254,6 +280,7 @@ pub async fn serve(
         let Ok(global_permit) = global_conns.clone().try_acquire_owned() else {
             // Non-blocking best-effort 421: never await I/O in the accept loop
             // so a slow-reading peer during a flood cannot stall other senders.
+            metrics.smtp_connection_rejected_global();
             let _ = stream.try_write(b"421 4.7.0 Server busy, too many concurrent connections\r\n");
             drop(stream);
             continue;
@@ -266,13 +293,16 @@ pub async fn serve(
             .try_acquire_conn(ip, config.max_conns_per_ip);
         if !allowed {
             drop(global_permit);
+            metrics.smtp_connection_rejected_per_ip();
             let _ = stream.try_write(b"421 4.7.0 Too many concurrent connections from your IP\r\n");
             drop(stream);
             continue;
         }
 
+        metrics.smtp_connection_opened();
         let guard = ConnGuard {
             tracker: tracker.clone(),
+            metrics: metrics.clone(),
             ip,
             _global_permit: global_permit,
         };
@@ -283,10 +313,23 @@ pub async fn serve(
         let ev = events_tx.clone();
         let fwd = forwarder.clone();
         let data_budget = data_byte_budget.clone();
+        let conn_metrics = metrics.clone();
 
         tokio::spawn(async move {
             let _guard = guard;
-            handle_connection(stream, peer, cfg, st, tls_ref, trk, ev, fwd, data_budget).await;
+            handle_connection(
+                stream,
+                peer,
+                cfg,
+                st,
+                tls_ref,
+                trk,
+                ev,
+                fwd,
+                data_budget,
+                conn_metrics,
+            )
+            .await;
         });
     }
 }
@@ -300,6 +343,7 @@ struct Session {
     events_tx: broadcast::Sender<MailEvent>,
     forwarder: Forwarder,
     data_byte_budget: Arc<Semaphore>,
+    metrics: Metrics,
     is_tls: bool,
     greeted: bool,
     mail_from: Option<String>,
@@ -616,6 +660,7 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .check_msg_rate(self.peer.ip(), self.config.max_msgs_per_ip_per_min);
         if !within_rate {
+            self.metrics.message_rejected_rate_limited();
             let _ = self
                 .reply(reader, "421 4.7.0 Rate limit exceeded, try again later")
                 .await;
@@ -651,12 +696,14 @@ impl Session {
             }
             Ok(Ok(DataReadResult::TooLarge)) => {
                 self.record_msg();
+                self.metrics.message_rejected_too_large();
                 let _ = self
                     .reply(reader, "552 5.3.4 Message size exceeds fixed maximum")
                     .await;
                 Next::Close
             }
             Ok(Ok(DataReadResult::Busy)) => {
+                self.metrics.message_rejected_temp_failure();
                 let _ = self
                     .reply(reader, "451 4.3.0 Server busy, try again later")
                     .await;
@@ -724,6 +771,7 @@ impl Session {
                     store: self.store.clone(),
                     forwarder: self.forwarder.clone(),
                     events_tx: self.events_tx.clone(),
+                    metrics: self.metrics.clone(),
                     fallback_owner: self.config.auth.anonymous_user_id.clone(),
                     now,
                     peer_ip,
@@ -736,7 +784,10 @@ impl Session {
                 };
                 deliver_planned(ctx, planned).await
             }
-            _ => "451 4.3.0 Temporary local storage failure",
+            _ => {
+                self.metrics.message_rejected_temp_failure();
+                "451 4.3.0 Temporary local storage failure"
+            }
         }
     }
 }
@@ -746,6 +797,7 @@ struct DeliveryCtx {
     store: Store,
     forwarder: Forwarder,
     events_tx: broadcast::Sender<MailEvent>,
+    metrics: Metrics,
     fallback_owner: String,
     now: i64,
     peer_ip: IpAddr,
@@ -770,6 +822,7 @@ async fn deliver_planned(ctx: DeliveryCtx, planned: Vec<(String, DeliveryPlan)>)
                     rcpt = %raw_rcpt,
                     "Blackholed inbound mail (relay bounce or tombstoned address)"
                 );
+                ctx.metrics.message_blackholed();
                 outcomes.push(RcptDeliveryOutcome::Discarded);
             }
             DeliveryPlan::Deliver { no_store: true, .. } => {
@@ -797,6 +850,24 @@ async fn deliver_planned(ctx: DeliveryCtx, planned: Vec<(String, DeliveryPlan)>)
     }
 
     let (reply, partial_failure) = select_data_reply(&outcomes);
+    if outcomes
+        .iter()
+        .any(|o| matches!(o, RcptDeliveryOutcome::Delivered))
+    {
+        ctx.metrics.message_ingested();
+    }
+    if outcomes
+        .iter()
+        .any(|o| matches!(o, RcptDeliveryOutcome::StorageFull))
+    {
+        ctx.metrics.message_rejected_storage_full();
+    }
+    if outcomes
+        .iter()
+        .any(|o| matches!(o, RcptDeliveryOutcome::TempFailure))
+    {
+        ctx.metrics.message_rejected_temp_failure();
+    }
     if partial_failure {
         tracing::warn!(
             peer = %ctx.peer_ip,
@@ -915,6 +986,7 @@ async fn forward_without_store(
         .await
         {
             Ok(Ok((msg_id, stored_owner))) => {
+                ctx.metrics.forward_spilled_to_store();
                 tracing::warn!(
                     peer = %ctx.peer_ip,
                     local_part = %routed_local_part,
@@ -930,6 +1002,7 @@ async fn forward_without_store(
                 RcptDeliveryOutcome::Delivered
             }
             Ok(Err(StoreError::Tombstoned)) => {
+                ctx.metrics.message_blackholed();
                 tracing::info!(
                     peer = %ctx.peer_ip,
                     local_part = %routed_local_part,
@@ -1016,6 +1089,7 @@ async fn store_recipient(
             RcptDeliveryOutcome::Delivered
         }
         Ok(Err(StoreError::Tombstoned)) => {
+            ctx.metrics.message_blackholed();
             tracing::info!(
                 peer = %ctx.peer_ip,
                 local_part = %routed_local_part,
@@ -1109,6 +1183,7 @@ async fn handle_connection(
     events_tx: broadcast::Sender<MailEvent>,
     forwarder: Forwarder,
     data_byte_budget: Arc<Semaphore>,
+    metrics: Metrics,
 ) {
     let session = Session {
         peer,
@@ -1119,6 +1194,7 @@ async fn handle_connection(
         events_tx,
         forwarder,
         data_byte_budget,
+        metrics,
         is_tls: false,
         greeted: false,
         mail_from: None,

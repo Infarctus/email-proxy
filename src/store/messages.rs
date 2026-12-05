@@ -643,9 +643,15 @@ impl Store {
         Ok(())
     }
 
+    /// Fast liveness probe for the database connection.
+    pub fn health_check(&self) -> Result<(), StoreError> {
+        let conn = self.lock_conn();
+        conn.query_row("SELECT 1", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     /// Trigger-maintained running totals over all message rows.
-    #[cfg(test)]
-    pub(crate) fn storage_stats(&self) -> Result<(i64, i64), StoreError> {
+    pub fn storage_totals(&self) -> Result<(i64, i64), StoreError> {
         let conn = self.lock_conn();
         let (count, bytes): (i64, i64) = conn.query_row(
             "SELECT msg_count, msg_bytes FROM storage_stats WHERE id = 1",

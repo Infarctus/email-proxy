@@ -2,6 +2,7 @@ mod config;
 mod config_file;
 mod forward;
 mod http;
+mod metrics;
 mod mime;
 mod smtp;
 mod store;
@@ -9,6 +10,8 @@ mod store;
 mod tests;
 #[cfg(test)]
 mod tests_http_config;
+#[cfg(test)]
+mod tests_observability;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -22,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{AuthMode, Config};
 use crate::forward::Forwarder;
 use crate::http::{AppState, MailEvent};
+use crate::metrics::Metrics;
 use crate::smtp::{SharedTls, load_tls_acceptor};
 use crate::store::Store;
 
@@ -84,7 +88,8 @@ async fn main() {
         AuthMode::Header => {}
     }
     let store = Store::open(config.clone()).expect("failed to initialize inbox store");
-    let forwarder = Forwarder::new(config.clone());
+    let metrics = Metrics::new();
+    let forwarder = Forwarder::with_metrics(config.clone(), metrics.clone());
 
     let tls: SharedTls = Arc::new(RwLock::new(load_configured_tls(&config)));
 
@@ -187,19 +192,21 @@ async fn main() {
         let tls_ref = tls.clone();
         let ev = events_tx.clone();
         let fwd = forwarder.clone();
+        let m = metrics.clone();
         async move {
-            let res = smtp::serve(smtp_listener, cfg, st, tls_ref, ev, fwd).await;
+            let res = smtp::serve_with_metrics(smtp_listener, cfg, st, tls_ref, ev, fwd, m).await;
             smtp_alive_task.store(false, Ordering::Relaxed);
             res
         }
     });
 
-    let app = http::router(AppState::new(
+    let app = http::router(AppState::with_metrics(
         config.clone(),
         store,
         forwarder,
         events_tx,
         smtp_alive,
+        metrics,
     ));
 
     let http_server = axum::serve(http_listener, app).with_graceful_shutdown(shutdown_signal());
