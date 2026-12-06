@@ -1,6 +1,6 @@
 [package]
 name = "email-proxy"
-version = "0.1.0"
+version = "0.2.0"
 description = "Disposable mail server: SMTP receiver with web UI, retention, locking and forwarding"
 license = "MIT"
 repository = "https://github.com/Infarctus/email-proxy"
