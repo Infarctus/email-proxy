@@ -588,12 +588,19 @@ impl Forwarder {
         parts: &ForwardParts,
     ) -> Result<(), String> {
         let valid = Store::validate_discord_webhook(webhook_url).map_err(|e| e.to_string())?;
-        let title = mime::sanitize_header_text(&parts.subject, 250);
+        let raw_title = mime::sanitize_header_text(&parts.subject, 250);
+        let title = if raw_title.is_empty() {
+            "(no subject)".to_string()
+        } else {
+            raw_title
+        };
         let desc = mime::plain_preview_from_parts(parts, 3400);
 
+        let to_val = mime::sanitize_header_text(envelope_to, 180);
+        let from_val = mime::sanitize_header_text(&parts.header_from, 180);
         let mut fields = vec![
-            json!({ "name": "To", "value": mime::sanitize_header_text(envelope_to, 180), "inline": true }),
-            json!({ "name": "From", "value": mime::sanitize_header_text(&parts.header_from, 180), "inline": true }),
+            json!({ "name": "To", "value": if to_val.is_empty() { "(unknown)" } else { &to_val }, "inline": true }),
+            json!({ "name": "From", "value": if from_val.is_empty() { "(unknown)" } else { &from_val }, "inline": true }),
         ];
         if !parts.attachments.is_empty() {
             let names: Vec<String> = parts

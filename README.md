@@ -42,7 +42,7 @@ dependencies beyond the OS.
 
 - **Docker** (easiest — see `compose.yml` or prebuilt images on GHCR), **or**
 - **Prebuilt Linux binaries** (`amd64` / `arm64`) from [GitHub Releases](https://github.com/Infarctus/email-proxy/releases), **or**
-- **Build from source**: Linux/Unix, Rust 1.85+ (edition 2024), and a C compiler (`gcc`/`cc`) for bundled SQLite and `ring`.
+- **Build from source**: Linux/Unix, Rust 1.89+ (edition 2024), and a C compiler (`gcc`/`cc`) for bundled SQLite and `ring`.
 
 ## Quickstart
 
@@ -148,10 +148,15 @@ address model:
 
 - **Permanent slots are disabled.** Creating or promoting a permanent address
   returns `403` (the UI hides the permanent-slot section entirely).
-- **Locking an address requires a password** (4–128 chars, hashed with
-  argon2). The lock is not tied to the anonymous identity; anyone who knows
-  the password can open, read, extend or delete the mailbox, and anyone
-  without it gets `403 Password required` / `403 Incorrect password`.
+- **Locking an address requires a password** (10–128 chars, hashed with
+  argon2, with exponential lockout after repeated wrong attempts). The lock is
+  not tied to the anonymous identity; anyone who knows the password can open,
+  read, extend or delete the mailbox (including its `base+tag` aliases), and
+  anyone without it gets `403 Password required` / `403 Incorrect password`
+  (`429` during backoff).
+- Note that per-user caps (`MAX_LOCKS_PER_USER`, `MAX_SSE_PER_USER`) apply to
+  the single shared anonymous identity in `AUTH_MODE=none` (i.e. globally across
+  the instance).
 - The dashboard prompts for the password when opening a locked inbox and
   sends it as the `X-Inbox-Password` header on every gated API call (it is
   never written to disk; keep it per browser session only). API clients pass
@@ -164,7 +169,8 @@ address model:
 
 In the config file these live under `[auth]` (`mode`, `user_header`,
 `name_header`, `internal_header`, `anonymous_user_id`, `anonymous_user_name`,
-`allow_none_non_loopback`) and `[security]` (`internal_auth_token`). The
+`allow_none_non_loopback`, `allow_header_without_internal_token`) and
+`[security]` (`internal_auth_token`). The
 environment names below keep working and override the file.
 
 | Variable | Default | Purpose |
@@ -176,6 +182,7 @@ environment names below keep working and override the file.
 | `AUTH_ANONYMOUS_USER_ID` | `anonymous` | Fixed user ID in `none` mode |
 | `AUTH_ANONYMOUS_USER_NAME` | `Anonymous` | Fixed display name in `none` mode |
 | `AUTH_NONE_ALLOW_NON_LOOPBACK` | `false` | Set to `1` to allow `AUTH_MODE=none` on a non-loopback `HTTP_BIND` |
+| `AUTH_HEADER_ALLOW_NO_INTERNAL_TOKEN` | `false` | Set to `1` to allow `AUTH_MODE=header` on a non-loopback `HTTP_BIND` without `INTERNAL_AUTH_TOKEN` |
 
 ## Configuration
 
@@ -232,9 +239,10 @@ variable that is unset defers to the file, then to the built-in default.
 | `SMTP_BIND` | `0.0.0.0:25` | SMTP listen address |
 | `HTTP_BIND` | `127.0.0.1:18025` | HTTP listen address |
 | `DATA_DIR` | `./data` | SQLite DB + blob storage directory |
-| `PUBLIC_ORIGIN` | `https://inbox.<MAIL_DOMAIN>` | Public origin used by the CSRF guard |
+| `PUBLIC_ORIGIN` | `https://inbox.<MAIL_DOMAIN>` | Public origin used by the CSRF guard and `Host` allowlist |
+| `ALLOWED_HOSTS` | *(unset)* | Optional comma-separated extra `Host` values allowed beyond `PUBLIC_ORIGIN` and loopback |
 | `TLS_CERT_PATH` / `TLS_KEY_PATH` | *(unset)* | PEM files for SMTP STARTTLS (disabled if unset); reloaded on SIGHUP |
-| `INTERNAL_AUTH_TOKEN` | *(unset)* | Shared secret required in `X-Internal-Auth` (recommended; header configurable via `INTERNAL_AUTH_HEADER`) |
+| `INTERNAL_AUTH_TOKEN` | *(unset)* | Shared secret required in `X-Internal-Auth` (required on non-loopback `header` binds unless opted out; header configurable via `INTERNAL_AUTH_HEADER`) |
 | `RUST_LOG` | `info` | Log filter (`tracing` syntax) |
 
 Retention (file section `[retention]`, durations): `UNREAD_TTL_SECS` (24h),
@@ -243,17 +251,22 @@ Retention (file section `[retention]`, durations): `UNREAD_TTL_SECS` (24h),
 `TOMBSTONE_TTL_SECS` (90d), `LOCK_DURATION_SECS` (7d),
 `MAX_LOCK_HORIZON_SECS` (7d).
 
-Limits (`[limits]` and `[forwarding]`, sizes):
+Limits (`[limits]` and `[forwarding]`, sizes; storage byte quotas count compressed on-disk blob sizes while UI message sizes report uncompressed RFC 5322 bytes):
 `MAX_MESSAGE_BYTES` (15 MiB), `MAX_RECIPIENTS` (20),
-`MAX_TOTAL_BYTES` (1 GiB), `MAX_UNCLAIMED_BYTES` (256 MiB),
-`MAX_UNCLAIMED_MESSAGES` (500), `MAX_MESSAGES_PER_ADDRESS` (100),
+`MAX_TOTAL_BYTES` (1 GiB), `MAX_UNCLAIMED_BYTES` (256 MiB, FIFO-evicted),
+`MAX_UNCLAIMED_MESSAGES` (500, FIFO-evicted), `MAX_MESSAGES_PER_ADDRESS` (100),
 `MAX_BYTES_PER_ADDRESS` (64 MiB), `MAX_LOCKS_PER_USER` (50),
 `MAX_PERMANENT_PER_USER` (5), `MAX_CONNS_PER_IP` (10),
-`MAX_SMTP_CONNS_GLOBAL` (64), `MAX_SMTP_INFLIGHT_BYTES` (64 MiB),
-`MAX_MSGS_PER_IP_PER_MIN` (30), `MAX_SSE_PER_USER` (8),
+`MAX_SMTP_CONNS_GLOBAL` (128), `MAX_SMTP_INFLIGHT_BYTES` (64 MiB),
+`MAX_MSGS_PER_IP_PER_MIN` (30), `MAX_MSGS_PER_IP_PER_DAY` (1000),
+`MAX_BYTES_PER_IP_PER_DAY` (256 MiB), `MAX_HTTP_RENDER_INFLIGHT_BYTES` (64 MiB),
+`MAX_SSE_PER_USER` (8),
 `MAX_PASSWORD_CONCURRENCY` (4, range 1–16),
 `MAX_FORWARD_BYTES` (5 MiB), `MAX_FORWARD_INFLIGHT_BYTES` (64 MiB),
 `MAX_RELAY_EMAILS_PER_DAY` (100).
+
+**DNS CAA recommendation**: because this server runs a catch-all MX for `MAIL_DOMAIN`, reserved/DCV local parts (`admin`, `administrator`, `hostmaster`, `webmaster`, `postmaster`, `abuse`, etc., and their `+tag` aliases) are rejected at `RCPT` with `550 5.1.1`. As defense in depth against email-based domain validation, also publish a DNS `CAA` record restricting issuance methods (RFC 8657), for example:
+`example.org. IN CAA 0 issue "letsencrypt.org; validationmethods=dns-01,http-01"`
 
 Forwarding toggles & verification (file section `[forwarding]`):
 - `ENABLE_EMAIL_FORWARDING` (`true`) — set to `false` to completely remove email forwarding from the UI, API (`404`), and SMTP delivery.

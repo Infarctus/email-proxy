@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::rejection::FormRejection;
 use axum::extract::{Form, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -18,7 +20,7 @@ use axum::{Json, Router};
 use futures_core::Stream;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 
 use crate::config::{AuthMode, Config, is_valid_user_id};
 use crate::forward::{Forwarder, html_escape};
@@ -63,6 +65,8 @@ pub struct AppState {
     pub sse_counts: Arc<Mutex<HashMap<String, usize>>>,
     pub test_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     pub password_sem: Arc<Semaphore>,
+    pub render_byte_budget: Arc<Semaphore>,
+    pub render_budget_kib: u32,
 }
 
 impl AppState {
@@ -93,6 +97,9 @@ impl AppState {
         metrics: Metrics,
     ) -> Self {
         let password_sem = Arc::new(Semaphore::new(config.max_password_concurrency));
+        let render_budget_kib = ((config.max_http_render_inflight_bytes / 1024).max(1024))
+            .min(u32::MAX as usize) as u32;
+        let render_byte_budget = Arc::new(Semaphore::new(render_budget_kib as usize));
         Self {
             config,
             store,
@@ -103,6 +110,8 @@ impl AppState {
             sse_counts: Arc::new(Mutex::new(HashMap::new())),
             test_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             password_sem,
+            render_byte_budget,
+            render_budget_kib,
         }
     }
 }
@@ -171,6 +180,13 @@ fn map_store_error(err: StoreError) -> Response {
         ),
         StoreError::PasswordRequired => ApiError::resp(StatusCode::FORBIDDEN, "Password required"),
         StoreError::WrongPassword => ApiError::resp(StatusCode::FORBIDDEN, "Incorrect password"),
+        StoreError::PasswordRateLimited(wait) => {
+            let mut resp = ApiError::resp(StatusCode::TOO_MANY_REQUESTS, err.to_string());
+            if let Ok(val) = HeaderValue::from_str(&wait.max(1).to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
         StoreError::EmailNotVerified => ApiError::resp(StatusCode::BAD_REQUEST, err.to_string()),
         StoreError::VerifyCooldown(_) | StoreError::VerifyLimitReached => {
             ApiError::resp(StatusCode::TOO_MANY_REQUESTS, err.to_string())
@@ -295,12 +311,13 @@ fn verify_csrf_inner(
         )));
     }
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        // Accept the Host-derived origin under both schemes so loopback http
-        // deployments (e.g. AUTH_MODE=none on 127.0.0.1) work in a browser.
-        // Cross-site pages cannot forge the Host header, so this stays safe.
-        let host_matches = headers
-            .get(header::HOST)
+        // Accept the Host-derived origin under both schemes only when the Host
+        // header itself is explicitly allowlisted (loopback, PUBLIC_ORIGIN host,
+        // or ALLOWED_HOSTS). This preserves loopback http deployments while
+        // preventing DNS rebinding attacks.
+        let host_matches = single_header_value(headers, "host")
             .and_then(|v| v.to_str().ok())
+            .filter(|h| config.is_allowed_http_host(h))
             .is_some_and(|h| {
                 origin.eq_ignore_ascii_case(&format!("https://{h}"))
                     || origin.eq_ignore_ascii_case(&format!("http://{h}"))
@@ -405,6 +422,121 @@ where
 }
 
 const PASSWORD_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+const RENDER_BUDGET_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn acquire_render_permits(
+    state: &AppState,
+    msg_id: &str,
+    multiplier: usize,
+) -> Result<OwnedSemaphorePermit, Box<Response>> {
+    let store = state.store.clone();
+    let id = msg_id.to_string();
+    let size_hint = tokio::task::spawn_blocking(move || store.message_raw_size_hint(&id))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(64 * 1024);
+    let estimated_kib = size_hint
+        .saturating_mul(multiplier)
+        .div_ceil(1024)
+        .clamp(64, state.render_budget_kib as usize) as u32;
+    match tokio::time::timeout(
+        RENDER_BUDGET_TIMEOUT,
+        state
+            .render_byte_budget
+            .clone()
+            .acquire_many_owned(estimated_kib),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(Box::new(ApiError::resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal worker error",
+        ))),
+        Err(_) => Err(Box::new(ApiError::resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server busy rendering messages; please retry shortly",
+        ))),
+    }
+}
+
+/// Reject requests whose `Host` header (or HTTP/2 `:authority`) is not in the
+/// configured allowlist (`PUBLIC_ORIGIN` host, loopback, or `ALLOWED_HOSTS`).
+/// Defends against DNS rebinding on both read and write endpoints.
+async fn enforce_allowed_host(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let mut host_values = req.headers().get_all(header::HOST).iter();
+    if let Some(first) = host_values.next() {
+        if host_values.next().is_some() {
+            return ApiError::resp(StatusCode::BAD_REQUEST, "Duplicate Host header");
+        }
+        let allowed = first
+            .to_str()
+            .ok()
+            .is_some_and(|h| state.config.is_allowed_http_host(h));
+        if !allowed {
+            return ApiError::resp(StatusCode::MISDIRECTED_REQUEST, "Host not allowed");
+        }
+    } else if let Some(authority) = req.uri().authority()
+        && !state.config.is_allowed_http_host(authority.as_str())
+    {
+        return ApiError::resp(StatusCode::MISDIRECTED_REQUEST, "Host not allowed");
+    }
+    next.run(req).await
+}
+
+/// Parse RFC 9110 `Accept-Encoding` quality values so `gzip;q=0` is honored
+/// as an explicit rejection rather than matched by substring.
+pub(crate) fn accepts_gzip(header_val: &str) -> bool {
+    let mut explicit_gzip: Option<f32> = None;
+    let mut wildcard_q: Option<f32> = None;
+
+    for raw_item in header_val.split(',') {
+        let mut parts = raw_item.split(';');
+        let Some(coding) = parts.next().map(|s| s.trim().to_ascii_lowercase()) else {
+            continue;
+        };
+        if coding.is_empty() {
+            continue;
+        }
+        let mut q = 1.0_f32;
+        let mut valid = true;
+        for param in parts {
+            let param = param.trim();
+            if param.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = param.split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+            {
+                match v.trim().parse::<f32>() {
+                    Ok(parsed) if (0.0..=1.0).contains(&parsed) => q = parsed,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if coding == "gzip" || coding == "x-gzip" {
+            explicit_gzip = Some(explicit_gzip.map_or(q, |prev| prev.max(q)));
+        } else if coding == "*" {
+            wildcard_q = Some(wildcard_q.map_or(q, |prev| prev.max(q)));
+        }
+    }
+
+    match explicit_gzip {
+        Some(q) => q > 0.0,
+        None => wildcard_q.is_some_and(|q| q > 0.0),
+    }
+}
 
 async fn run_blocking_with_password_permit<F, T>(
     sem: &Arc<Semaphore>,
@@ -491,7 +623,11 @@ pub fn router(state: AppState) -> Router {
             );
     }
 
-    r.with_state(state)
+    r.layer(middleware::from_fn_with_state(
+        state.clone(),
+        enforce_allowed_host,
+    ))
+    .with_state(state)
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
@@ -1519,6 +1655,10 @@ async fn read_message(
     Path(msg_id): Path<String>,
     inbox: InboxPassword,
 ) -> Response {
+    let _render_permit = match acquire_render_permits(&state, &msg_id, 3).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
     let store = state.store.clone();
     let password = inbox.0;
     let needs_permit = password.is_some();
@@ -1579,6 +1719,10 @@ async fn get_message_html(
     Query(query): Query<HtmlQuery>,
     inbox: InboxPassword,
 ) -> Response {
+    let _render_permit = match acquire_render_permits(&state, &msg_id, 3).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
     let allow_remote = query.remote == 1;
     let store = state.store.clone();
     let password = inbox.0;
@@ -1628,7 +1772,12 @@ async fn download_raw(
     let accept_gzip = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+        .is_some_and(accepts_gzip);
+    let multiplier = if accept_gzip { 1 } else { 2 };
+    let _render_permit = match acquire_render_permits(&state, &msg_id, multiplier).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
     let store = state.store.clone();
     let msg_id_clone = msg_id.clone();
     let password = inbox.0;
@@ -1689,6 +1838,10 @@ async fn download_attachment(
     Path((msg_id, idx)): Path<(String, usize)>,
     inbox: InboxPassword,
 ) -> Response {
+    let _render_permit = match acquire_render_permits(&state, &msg_id, 2).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
     let store = state.store.clone();
     let password = inbox.0;
     let needs_permit = password.is_some();

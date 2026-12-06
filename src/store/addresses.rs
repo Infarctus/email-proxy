@@ -593,7 +593,7 @@ impl Store {
 
             if let Some(hash) = lock_hash.as_deref() {
                 if verified_hash.as_deref() != Some(hash) {
-                    self.check_password_gate(hash, password)?;
+                    self.check_password_gate(&lp, hash, password, now)?;
                 }
             } else if owner_id.as_deref() != Some(user_id) {
                 tx.commit()?;
@@ -919,6 +919,9 @@ impl Store {
         now: i64,
     ) -> Result<(AddressView, Vec<MessageSummary>), StoreError> {
         let lp = Self::normalize_local_part(raw_local_part, &self.config.mail_domain)?;
+        if self.is_reserved_local_part(&lp) {
+            return Err(StoreError::ReservedLocalPart(lp));
+        }
         let verified_hash = self.preverify_address_password(&lp, password, now)?;
 
         let (view, messages, to_unlink) = {
@@ -927,26 +930,28 @@ impl Store {
 
             let mut to_unlink = Self::purge_expired_lock_for_local_part(&tx, &lp, now)?;
 
-            // Plus-addressing lookup: if `base+tag` has an owned base, route to `base`
-            // for its owner and deny foreign users with LockedByOther.
+            // Plus-addressing lookup: if `base+tag` has an owned or password-locked base,
+            // route to `base` (denying foreign users with LockedByOther or gating with the
+            // base's password).
             let mut lookup_lp = lp.clone();
             if let Some((base, _tag)) = lp.split_once('+')
                 && !base.is_empty()
             {
                 to_unlink.extend(Self::purge_expired_lock_for_local_part(&tx, base, now)?);
-                let base_owner: Option<String> = tx
-                        .query_row(
-                            "SELECT owner_id FROM addresses
-                             WHERE local_part = ?1
-                               AND owner_id IS NOT NULL
-                               AND (is_permanent = 1 OR (locked_until IS NOT NULL AND locked_until > ?2))",
-                            params![base, now],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .flatten();
-                if let Some(owner) = base_owner {
-                    if owner != user_id {
+                let base_state: Option<(Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT owner_id, lock_password_hash FROM addresses
+                         WHERE local_part = ?1
+                           AND (owner_id IS NOT NULL OR lock_password_hash IS NOT NULL)
+                           AND (is_permanent = 1 OR (locked_until IS NOT NULL AND locked_until > ?2))",
+                        params![base, now],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((base_owner, _base_lock_hash)) = base_state {
+                    if let Some(owner) = base_owner
+                        && owner != user_id
+                    {
                         tx.commit()?;
                         drop(conn);
                         self.unlink_blobs(&to_unlink);
@@ -1025,7 +1030,7 @@ impl Store {
             if is_private && !owned_by_me {
                 if let Some(hash) = lock_hash.as_deref() {
                     if verified_hash.as_deref() != Some(hash) {
-                        self.check_password_gate(hash, password)?;
+                        self.check_password_gate(&lookup_lp, hash, password, now)?;
                     }
                 } else {
                     tx.commit()?;
@@ -1156,28 +1161,30 @@ impl Store {
             let mut to_unlink = Self::purge_expired_lock_for_local_part(&tx, &lp, now)?;
             Self::check_tombstone_tx(&tx, &lp, user_id, now)?;
 
-            // Prevent locking `base+tag` when `base` is tombstoned or owned by another user.
+            // Prevent locking `base+tag` when `base` is tombstoned, owned by another user,
+            // or already password-locked (in which case `base+tag` routes to `base`).
             if let Some(base) = plus_base {
                 to_unlink.extend(Self::purge_expired_lock_for_local_part(&tx, base, now)?);
                 Self::check_base_tombstone_readonly_tx(&tx, base, user_id, now)?;
-                let base_owner: Option<String> = tx
+                let base_state: Option<(Option<String>, Option<String>)> = tx
                     .query_row(
-                        "SELECT owner_id FROM addresses
+                        "SELECT owner_id, lock_password_hash FROM addresses
                          WHERE local_part = ?1
-                           AND owner_id IS NOT NULL
+                           AND (owner_id IS NOT NULL OR lock_password_hash IS NOT NULL)
                            AND (is_permanent = 1 OR (locked_until IS NOT NULL AND locked_until > ?2))",
                         params![base, now],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()?
-                    .flatten();
-                if let Some(owner) = base_owner
-                    && owner != user_id
-                {
-                    tx.commit()?;
-                    drop(conn);
-                    self.unlink_blobs(&to_unlink);
-                    return Err(StoreError::LockedByOther);
+                    .optional()?;
+                if let Some((base_owner, base_lock_hash)) = base_state {
+                    let blocked = base_lock_hash.is_some()
+                        || base_owner.as_deref().is_some_and(|owner| owner != user_id);
+                    if blocked {
+                        tx.commit()?;
+                        drop(conn);
+                        self.unlink_blobs(&to_unlink);
+                        return Err(StoreError::LockedByOther);
+                    }
                 }
             }
 
@@ -1222,7 +1229,7 @@ impl Store {
                 }
                 Some((id, None, _, _, Some(hash))) => {
                     if verified_hash.as_deref() != Some(hash.as_str()) {
-                        self.check_password_gate(&hash, password)?;
+                        self.check_password_gate(&lp, &hash, password, now)?;
                     }
                     let target = lock_until.min(max_allowed);
                     tx.execute(
@@ -1346,7 +1353,7 @@ impl Store {
                 }
                 (None, Some(hash)) => {
                     if verified_hash.as_deref() != Some(hash) {
-                        self.check_password_gate(hash, password)?;
+                        self.check_password_gate(&lp, hash, password, now)?;
                     }
                     let max_allowed = now + self.config.max_lock_horizon_secs;
                     let target = (now + self.config.lock_duration_secs).min(max_allowed);
@@ -1425,7 +1432,7 @@ impl Store {
                     }
                     (None, Some(hash)) => {
                         if verified_hash.as_deref() != Some(hash) {
-                            self.check_password_gate(hash, password)?;
+                            self.check_password_gate(&lp, hash, password, now)?;
                         }
                     }
                     (None, None) => {

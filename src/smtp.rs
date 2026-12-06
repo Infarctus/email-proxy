@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io::{BufReader, ErrorKind};
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
@@ -9,6 +8,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader, ReadBuf,
 };
@@ -28,9 +29,11 @@ use crate::store::{DeliveryPlan, Store, StoreError};
 
 const MAX_CMD_LINE_BYTES: usize = 4096;
 const MAX_DATA_LINE_BYTES: usize = 65536;
+const PRE_EHLO_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DATA_READ_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_SESSION_DURATION: Duration = Duration::from_secs(300);
 const MAX_COMMANDS_PER_SESSION: usize = 100;
 const DATA_FORWARD_DEADLINE: Duration = Duration::from_secs(25);
 
@@ -56,34 +59,26 @@ pub(crate) fn select_data_reply(outcomes: &[RcptDeliveryOutcome]) -> (&'static s
     }
     if storage_full == 0 && temp_failure == 0 {
         ("250 2.0.0 Ok: queued", false)
-    } else if delivered > 0 {
-        ("250 2.0.0 Ok: queued", true)
     } else if storage_full > 0 && temp_failure == 0 {
-        ("452 4.3.1 Insufficient system storage", false)
+        ("452 4.3.1 Insufficient system storage", delivered > 0)
     } else {
-        ("451 4.3.0 Temporary local storage failure", false)
+        ("451 4.3.0 Temporary local storage failure", delivered > 0)
     }
 }
 
 pub type SharedTls = Arc<RwLock<Option<TlsAcceptor>>>;
 
 pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, String> {
-    let cert_file = File::open(cert_path)
-        .map_err(|e| format!("failed to open TLS cert {}: {e}", cert_path.display()))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs = rustls_pemfile::certs(&mut cert_reader)
+    let certs = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| format!("failed to open TLS cert {}: {e}", cert_path.display()))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse TLS cert PEM: {e}"))?;
     if certs.is_empty() {
         return Err("TLS cert file contains no certificates".to_string());
     }
 
-    let key_file = File::open(key_path)
-        .map_err(|e| format!("failed to open TLS key {}: {e}", key_path.display()))?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| format!("failed to parse TLS key PEM: {e}"))?
-        .ok_or_else(|| "TLS key file contains no private key".to_string())?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| format!("failed to load TLS key {}: {e}", key_path.display()))?;
 
     let server_config = ServerConfig::builder()
         .with_no_client_auth()
@@ -95,8 +90,8 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
 
 /// Normalize peer IPs for per-client connection and message rate tracking:
 /// IPv4-mapped IPv6 addresses collapse to IPv4, and native IPv6 addresses
-/// normalize to their `/64` prefix so a sender cannot bypass limits across
-/// addresses in a single allocation.
+/// normalize to their `/48` prefix so a sender with a routed allocation cannot
+/// trivially multiply connection/rate slots across `/64` subnets.
 pub(crate) fn rate_limit_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
@@ -104,7 +99,7 @@ pub(crate) fn rate_limit_key(ip: IpAddr) -> IpAddr {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return IpAddr::V4(mapped);
             }
-            let prefix = u128::from(v6) & (!0u128 << 64);
+            let prefix = u128::from(v6) & (!0u128 << 80);
             IpAddr::V6(std::net::Ipv6Addr::from(prefix))
         }
     }
@@ -114,6 +109,7 @@ pub(crate) fn rate_limit_key(ip: IpAddr) -> IpAddr {
 struct RateTracker {
     active_conns: HashMap<IpAddr, usize>,
     msg_timestamps: HashMap<IpAddr, VecDeque<Instant>>,
+    daily_usage: HashMap<IpAddr, (i64, usize, u64)>,
 }
 
 impl RateTracker {
@@ -175,6 +171,39 @@ impl RateTracker {
                 }
                 !v.is_empty()
             });
+        }
+    }
+
+    fn check_daily_quota(
+        &self,
+        ip: IpAddr,
+        day_key: i64,
+        max_msgs: usize,
+        max_bytes: u64,
+        incoming_bytes: u64,
+    ) -> bool {
+        if max_msgs == 0 || incoming_bytes > max_bytes {
+            return false;
+        }
+        let key = rate_limit_key(ip);
+        match self.daily_usage.get(&key) {
+            Some(&(stored_day, msgs, bytes)) if stored_day == day_key => {
+                msgs < max_msgs && bytes.saturating_add(incoming_bytes) <= max_bytes
+            }
+            _ => true,
+        }
+    }
+
+    fn record_daily_usage(&mut self, ip: IpAddr, day_key: i64, bytes: u64) {
+        let key = rate_limit_key(ip);
+        let entry = self.daily_usage.entry(key).or_insert((day_key, 0, 0));
+        if entry.0 != day_key {
+            *entry = (day_key, 0, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.2 = entry.2.saturating_add(bytes);
+        if self.daily_usage.len() > 4096 {
+            self.daily_usage.retain(|_, (d, _, _)| *d == day_key);
         }
     }
 }
@@ -311,8 +340,8 @@ pub async fn serve_with_shutdown(
         while active_tasks.try_join_next().is_some() {}
 
         let accept_res = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
                 continue;
@@ -428,6 +457,7 @@ struct Session {
     metrics: Metrics,
     is_tls: bool,
     greeted: bool,
+    session_deadline: Instant,
     mail_from: Option<String>,
     rcpt_to: Vec<(String, String)>,
     rcpt_seen: HashSet<String>,
@@ -446,11 +476,16 @@ impl Session {
         self.rcpt_seen.clear();
     }
 
-    fn record_msg(&self) {
-        self.tracker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_msg(self.peer.ip());
+    fn record_msg(&self, bytes: u64) {
+        let day_key = Store::now_secs() / 86_400;
+        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.record_msg(self.peer.ip());
+        tracker.record_daily_usage(self.peer.ip(), day_key, bytes);
+    }
+
+    fn remaining_session_time(&self) -> Duration {
+        self.session_deadline
+            .saturating_duration_since(Instant::now())
     }
 
     async fn reply(
@@ -477,8 +512,29 @@ impl Session {
         let mut cmd_count: usize = 0;
 
         loop {
+            let remaining = self.remaining_session_time();
+            if remaining.is_zero() {
+                let _ = self
+                    .reply(&mut reader, "421 4.4.2 Session time limit exceeded")
+                    .await;
+                return;
+            }
+            let cmd_timeout = if self.greeted {
+                READ_TIMEOUT
+            } else {
+                PRE_EHLO_READ_TIMEOUT
+            }
+            .min(remaining);
+
             line_buf.clear();
-            match read_bounded_line(&mut reader, &mut line_buf, MAX_CMD_LINE_BYTES).await {
+            match read_bounded_line_with_timeout(
+                &mut reader,
+                &mut line_buf,
+                MAX_CMD_LINE_BYTES,
+                cmd_timeout,
+            )
+            .await
+            {
                 Ok(ReadLineStatus::Ok) => {}
                 Ok(ReadLineStatus::Eof) => return,
                 Ok(ReadLineStatus::TooLong) => {
@@ -523,7 +579,11 @@ impl Session {
                         SmtpStream::Plain(s) => s,
                         SmtpStream::Tls(_) => return,
                     };
-                    match timeout(Duration::from_secs(20), acceptor.accept(plain)).await {
+                    let tls_timeout = Duration::from_secs(20).min(self.remaining_session_time());
+                    if tls_timeout.is_zero() {
+                        return;
+                    }
+                    match timeout(tls_timeout, acceptor.accept(plain)).await {
                         Ok(Ok(tls_stream)) => {
                             reader = TokioBufReader::new(SmtpStream::Tls(Box::new(tls_stream)));
                             self.is_tls = true;
@@ -715,6 +775,12 @@ impl Session {
         }
         match Store::normalize_local_part(lp_raw, &self.config.mail_domain) {
             Ok(normalized) => {
+                if !self.store.is_relay_bounce_local_part(&normalized)
+                    && self.store.is_reserved_local_part(&normalized)
+                {
+                    let _ = self.reply(reader, "550 5.1.1 Mailbox unavailable").await;
+                    return Next::Continue;
+                }
                 if self.rcpt_seen.insert(normalized.clone()) {
                     self.rcpt_to.push((normalized, raw_addr));
                 }
@@ -737,15 +803,30 @@ impl Session {
             return Next::Continue;
         }
 
-        let within_rate = self
-            .tracker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check_msg_rate(self.peer.ip(), self.config.max_msgs_per_ip_per_min);
+        let day_key = Store::now_secs() / 86_400;
+        let within_rate = {
+            let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.check_msg_rate(self.peer.ip(), self.config.max_msgs_per_ip_per_min)
+                && tracker.check_daily_quota(
+                    self.peer.ip(),
+                    day_key,
+                    self.config.max_msgs_per_ip_per_day,
+                    self.config.max_bytes_per_ip_per_day,
+                    0,
+                )
+        };
         if !within_rate {
             self.metrics.message_rejected_rate_limited();
             let _ = self
                 .reply(reader, "421 4.7.0 Rate limit exceeded, try again later")
+                .await;
+            return Next::Close;
+        }
+
+        let remaining = self.remaining_session_time();
+        if remaining.is_zero() {
+            let _ = self
+                .reply(reader, "421 4.4.2 Session time limit exceeded")
                 .await;
             return Next::Close;
         }
@@ -759,7 +840,7 @@ impl Session {
         }
 
         match timeout(
-            DATA_READ_TIMEOUT,
+            DATA_READ_TIMEOUT.min(remaining),
             read_smtp_data(
                 reader,
                 self.config.max_message_bytes,
@@ -769,7 +850,30 @@ impl Session {
         .await
         {
             Ok(Ok(DataReadResult::Ok(raw_bytes, _data_permits))) => {
-                self.record_msg();
+                let byte_len = raw_bytes.len() as u64;
+                let within_daily_bytes = self
+                    .tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check_daily_quota(
+                        self.peer.ip(),
+                        day_key,
+                        self.config.max_msgs_per_ip_per_day,
+                        self.config.max_bytes_per_ip_per_day,
+                        byte_len,
+                    );
+                self.record_msg(byte_len);
+                if !within_daily_bytes {
+                    self.metrics.message_rejected_rate_limited();
+                    let _ = self
+                        .reply(
+                            reader,
+                            "452 4.7.0 Daily byte quota exceeded, try again later",
+                        )
+                        .await;
+                    drop(_data_permits);
+                    return Next::Close;
+                }
                 let reply = self.deliver_data(raw_bytes).await;
                 if self.reply(reader, reply).await.is_err() {
                     return Next::Close;
@@ -778,7 +882,7 @@ impl Session {
                 Next::Continue
             }
             Ok(Ok(DataReadResult::TooLarge)) => {
-                self.record_msg();
+                self.record_msg(self.config.max_message_bytes as u64);
                 self.metrics.message_rejected_too_large();
                 let _ = self
                     .reply(reader, "552 5.3.4 Message size exceeds fixed maximum")
@@ -962,7 +1066,8 @@ async fn deliver_planned(ctx: DeliveryCtx, planned: Vec<(String, DeliveryPlan)>)
         tracing::warn!(
             peer = %ctx.peer_ip,
             outcomes = ?outcomes,
-            "Partial delivery failure across recipients; returning 250 to avoid duplicate retries"
+            reply = %reply,
+            "Partial delivery failure across recipients; returning 4xx so sending MTA retries rather than silently dropping failed recipients"
         );
     }
     reply
@@ -970,6 +1075,9 @@ async fn deliver_planned(ctx: DeliveryCtx, planned: Vec<(String, DeliveryPlan)>)
 
 /// Case 1: Permanent + forwarding enabled. Try a direct no-store forward and
 /// spill the message into the inbox if forwarding fails or times out.
+/// Note: if the outbound relay accepts the message right as `DATA_FORWARD_DEADLINE`
+/// expires, the local timeout can trigger spill-to-store as well (preferring a
+/// possible duplicate over silent mail loss).
 async fn forward_without_store(
     ctx: DeliveryCtx,
     raw_rcpt: String,
@@ -1287,6 +1395,7 @@ async fn handle_connection(
         metrics,
         is_tls: false,
         greeted: false,
+        session_deadline: Instant::now() + MAX_SESSION_DURATION,
         mail_from: None,
         rcpt_to: Vec::new(),
         rcpt_seen: HashSet::new(),
@@ -1306,9 +1415,18 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     out: &mut Vec<u8>,
     max_len: usize,
 ) -> std::io::Result<ReadLineStatus> {
+    read_bounded_line_with_timeout(reader, out, max_len, READ_TIMEOUT).await
+}
+
+async fn read_bounded_line_with_timeout<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_len: usize,
+    read_timeout: Duration,
+) -> std::io::Result<ReadLineStatus> {
     out.clear();
     loop {
-        let available = timeout(READ_TIMEOUT, reader.fill_buf())
+        let available = timeout(read_timeout, reader.fill_buf())
             .await
             .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "read timeout"))??;
         if available.is_empty() {
@@ -1422,23 +1540,26 @@ async fn write_line<W: AsyncWriteExt + Unpin>(writer: &mut W, msg: &str) -> std:
     .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "write timeout"))?
 }
 
-fn parse_envelope_addr(arg: &str, prefix: &str) -> Option<String> {
+pub(crate) fn parse_envelope_addr(arg: &str, prefix: &str) -> Option<String> {
     let head = arg.get(..prefix.len())?;
     if !head.eq_ignore_ascii_case(prefix) {
         return None;
     }
     let rest = arg[prefix.len()..].trim();
-    if let Some(after_lt) = rest.strip_prefix('<') {
+    let candidate = if let Some(after_lt) = rest.strip_prefix('<') {
         let end = after_lt.find('>')?;
-        Some(after_lt[..end].trim().to_string())
+        after_lt[..end].trim().to_string()
     } else {
         let token = rest.split_whitespace().next()?;
         if token.is_empty() {
-            None
-        } else {
-            Some(token.to_string())
+            return None;
         }
+        token.to_string()
+    };
+    if candidate.chars().any(char::is_control) {
+        return None;
     }
+    Some(candidate)
 }
 
 fn parse_size_param(arg: &str) -> Option<usize> {
@@ -1518,18 +1639,18 @@ mod rate_tracker_tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn ipv6_rate_limit_normalizes_to_64_and_unmaps_v4() {
+    fn ipv6_rate_limit_normalizes_to_48_and_unmaps_v4() {
         let mut tracker = RateTracker::default();
         let a = IpAddr::V6("2001:db8:abcd:1::1".parse::<Ipv6Addr>().unwrap());
-        let b = IpAddr::V6("2001:db8:abcd:1::ffff:2".parse::<Ipv6Addr>().unwrap());
-        let other_subnet = IpAddr::V6("2001:db8:abcd:2::1".parse::<Ipv6Addr>().unwrap());
+        let b = IpAddr::V6("2001:db8:abcd:2::ffff:2".parse::<Ipv6Addr>().unwrap());
+        let other_allocation = IpAddr::V6("2001:db8:abce:1::1".parse::<Ipv6Addr>().unwrap());
 
         assert_eq!(rate_limit_key(a), rate_limit_key(b));
-        assert_ne!(rate_limit_key(a), rate_limit_key(other_subnet));
+        assert_ne!(rate_limit_key(a), rate_limit_key(other_allocation));
 
         assert!(tracker.try_acquire_conn(a, 1));
         assert!(!tracker.try_acquire_conn(b, 1));
-        assert!(tracker.try_acquire_conn(other_subnet, 1));
+        assert!(tracker.try_acquire_conn(other_allocation, 1));
         tracker.release_conn(b);
         assert!(tracker.try_acquire_conn(a, 1));
 

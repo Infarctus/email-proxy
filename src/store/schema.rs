@@ -68,6 +68,7 @@ impl Store {
                         )
                     ) STORED,
                     size_bytes INTEGER NOT NULL,
+                    disk_bytes INTEGER NOT NULL,
                     envelope_from TEXT NOT NULL,
                     envelope_to TEXT NOT NULL,
                     header_from TEXT NOT NULL,
@@ -141,13 +142,13 @@ impl Store {
                 CREATE TRIGGER messages_stats_insert AFTER INSERT ON messages
                 BEGIN
                     UPDATE storage_stats
-                    SET msg_count = msg_count + 1, msg_bytes = msg_bytes + NEW.size_bytes
+                    SET msg_count = msg_count + 1, msg_bytes = msg_bytes + NEW.disk_bytes
                     WHERE id = 1;
                 END;
                 CREATE TRIGGER messages_stats_delete AFTER DELETE ON messages
                 BEGIN
                     UPDATE storage_stats
-                    SET msg_count = msg_count - 1, msg_bytes = msg_bytes - OLD.size_bytes
+                    SET msg_count = msg_count - 1, msg_bytes = msg_bytes - OLD.disk_bytes
                     WHERE id = 1;
                 END;
                 ",
@@ -388,6 +389,44 @@ impl Store {
                     count INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (user_id, day_key)
                 );
+                ",
+            )?;
+            tx.pragma_update(None, "user_version", 6)?;
+            tx.commit()?;
+            tracing::info!("Migrated database schema to v6");
+        }
+
+        if user_version < 7 {
+            // Separate uncompressed message size (`size_bytes`, displayed in UI)
+            // from compressed on-disk blob size (`disk_bytes`, used for storage quotas).
+            let msg_cols = Self::table_columns(conn, "messages")?;
+            let tx = conn.transaction()?;
+            if !msg_cols.contains("disk_bytes") {
+                tx.execute_batch(
+                    "ALTER TABLE messages ADD COLUMN disk_bytes INTEGER NOT NULL DEFAULT 0;
+                     UPDATE messages SET disk_bytes = size_bytes;",
+                )?;
+            }
+            tx.execute_batch(
+                "
+                DROP TRIGGER IF EXISTS messages_stats_insert;
+                CREATE TRIGGER messages_stats_insert AFTER INSERT ON messages
+                BEGIN
+                    UPDATE storage_stats
+                    SET msg_count = msg_count + 1, msg_bytes = msg_bytes + NEW.disk_bytes
+                    WHERE id = 1;
+                END;
+                DROP TRIGGER IF EXISTS messages_stats_delete;
+                CREATE TRIGGER messages_stats_delete AFTER DELETE ON messages
+                BEGIN
+                    UPDATE storage_stats
+                    SET msg_count = msg_count - 1, msg_bytes = msg_bytes - OLD.disk_bytes
+                    WHERE id = 1;
+                END;
+                UPDATE storage_stats
+                SET msg_count = (SELECT COUNT(*) FROM messages),
+                    msg_bytes = (SELECT COALESCE(SUM(disk_bytes), 0) FROM messages)
+                WHERE id = 1;
                 ",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

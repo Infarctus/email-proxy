@@ -86,6 +86,8 @@ pub struct ServerSection {
     /// Kept relative to the working directory, like `DATA_DIR`.
     pub data_dir: Option<PathBuf>,
     pub public_origin: Option<String>,
+    /// Additional HTTP `Host` values allowed beyond `public_origin` and loopback.
+    pub allowed_hosts: Option<Vec<String>>,
     /// `tracing` filter, equivalent to `RUST_LOG`.
     pub log: Option<String>,
 }
@@ -107,6 +109,7 @@ pub struct AuthSection {
     pub anonymous_user_id: Option<String>,
     pub anonymous_user_name: Option<String>,
     pub allow_none_non_loopback: Option<bool>,
+    pub allow_header_without_internal_token: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -144,6 +147,9 @@ pub struct LimitsSection {
     pub max_smtp_conns_global: Option<usize>,
     pub max_smtp_inflight_bytes: Option<ByteSize>,
     pub max_msgs_per_ip_per_min: Option<usize>,
+    pub max_msgs_per_ip_per_day: Option<usize>,
+    pub max_bytes_per_ip_per_day: Option<ByteSize>,
+    pub max_http_render_inflight_bytes: Option<ByteSize>,
     pub max_sse_per_user: Option<usize>,
     pub max_password_concurrency: Option<usize>,
 }

@@ -243,7 +243,7 @@ fn expired_password_locked_messages_are_rejected_and_purged_before_sweep() {
         ("exp-del", "delete"),
     ] {
         store
-            .lock_address("anonymous", "Anonymous", lp, Some("s3cr3t"), t0)
+            .lock_address("anonymous", "Anonymous", lp, Some("s3cr3tpass"), t0)
             .unwrap();
         // Ingest shortly before the lock expires so the message itself is still
         // live (`m.expires_at > expired_at`) while `a.locked_until <= expired_at`.
@@ -264,7 +264,7 @@ fn expired_password_locked_messages_are_rejected_and_purged_before_sweep() {
         match op {
             "read" => {
                 let err = store
-                    .read_message("anonymous", &msg_id, Some("s3cr3t"), expired_at)
+                    .read_message("anonymous", &msg_id, Some("s3cr3tpass"), expired_at)
                     .unwrap_err();
                 assert!(matches!(err, crate::store::StoreError::NotFound), "{err:?}");
             }
@@ -274,7 +274,7 @@ fn expired_password_locked_messages_are_rejected_and_purged_before_sweep() {
                         "anonymous",
                         &msg_id,
                         false,
-                        Some("s3cr3t"),
+                        Some("s3cr3tpass"),
                         expired_at,
                     )
                     .unwrap_err();
@@ -282,13 +282,13 @@ fn expired_password_locked_messages_are_rejected_and_purged_before_sweep() {
             }
             "extend" => {
                 let err = store
-                    .extend_message("anonymous", &msg_id, Some("s3cr3t"), expired_at)
+                    .extend_message("anonymous", &msg_id, Some("s3cr3tpass"), expired_at)
                     .unwrap_err();
                 assert!(matches!(err, crate::store::StoreError::NotFound), "{err:?}");
             }
             "delete" => {
                 let err = store
-                    .delete_message("anonymous", &msg_id, Some("s3cr3t"), expired_at)
+                    .delete_message("anonymous", &msg_id, Some("s3cr3tpass"), expired_at)
                     .unwrap_err();
                 assert!(matches!(err, crate::store::StoreError::NotFound), "{err:?}");
             }

@@ -12,6 +12,8 @@ mod tests;
 mod tests_http_config;
 #[cfg(test)]
 mod tests_observability;
+#[cfg(test)]
+mod tests_security_review;
 
 use std::io::{Read, Write};
 use std::net::TcpStream as StdTcpStream;

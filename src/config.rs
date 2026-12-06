@@ -57,6 +57,8 @@ pub struct AuthConfig {
     pub anonymous_user_name: String,
     /// Escape hatch allowing `AUTH_MODE=none` on a non-loopback HTTP bind.
     pub allow_non_loopback: bool,
+    /// Escape hatch allowing `AUTH_MODE=header` on a non-loopback HTTP bind without `INTERNAL_AUTH_TOKEN`.
+    pub allow_header_without_internal_token: bool,
 }
 
 impl Default for AuthConfig {
@@ -69,6 +71,7 @@ impl Default for AuthConfig {
             anonymous_user_id: "anonymous".to_string(),
             anonymous_user_name: "Anonymous".to_string(),
             allow_non_loopback: false,
+            allow_header_without_internal_token: false,
         }
     }
 }
@@ -121,8 +124,13 @@ impl AuthConfig {
                 || defaults.anonymous_user_name.clone(),
             ),
             allow_non_loopback: pick(
-                env.bool("AUTH_NONE_ALLOW_NON_LOOPBACK"),
+                env.flag("AUTH_NONE_ALLOW_NON_LOOPBACK")?,
                 file.allow_none_non_loopback,
+                || false,
+            ),
+            allow_header_without_internal_token: pick(
+                env.flag("AUTH_HEADER_ALLOW_NO_INTERNAL_TOKEN")?,
+                file.allow_header_without_internal_token,
                 || false,
             ),
         })
@@ -201,6 +209,7 @@ pub const ENV_KEYS: &[&str] = &[
     "HTTP_BIND",
     "DATA_DIR",
     "PUBLIC_ORIGIN",
+    "ALLOWED_HOSTS",
     "RUST_LOG",
     // TLS
     "TLS_CERT_PATH",
@@ -213,6 +222,7 @@ pub const ENV_KEYS: &[&str] = &[
     "AUTH_ANONYMOUS_USER_ID",
     "AUTH_ANONYMOUS_USER_NAME",
     "AUTH_NONE_ALLOW_NON_LOOPBACK",
+    "AUTH_HEADER_ALLOW_NO_INTERNAL_TOKEN",
     "INTERNAL_AUTH_TOKEN",
     // Retention
     "UNREAD_TTL_SECS",
@@ -237,6 +247,9 @@ pub const ENV_KEYS: &[&str] = &[
     "MAX_SMTP_CONNS_GLOBAL",
     "MAX_SMTP_INFLIGHT_BYTES",
     "MAX_MSGS_PER_IP_PER_MIN",
+    "MAX_MSGS_PER_IP_PER_DAY",
+    "MAX_BYTES_PER_IP_PER_DAY",
+    "MAX_HTTP_RENDER_INFLIGHT_BYTES",
     "MAX_SSE_PER_USER",
     "MAX_PASSWORD_CONCURRENCY",
     // Forwarding
@@ -268,6 +281,7 @@ pub struct Config {
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
     pub public_origin: String,
+    pub allowed_hosts: Vec<String>,
     pub internal_auth_token: Option<String>,
     pub auth: AuthConfig,
     /// Effective `tracing` filter: `RUST_LOG`, else `server.log`, else `info`.
@@ -302,6 +316,9 @@ pub struct Config {
     pub max_smtp_conns_global: usize,
     pub max_smtp_inflight_bytes: usize,
     pub max_msgs_per_ip_per_min: usize,
+    pub max_msgs_per_ip_per_day: usize,
+    pub max_bytes_per_ip_per_day: u64,
+    pub max_http_render_inflight_bytes: usize,
     pub max_sse_per_user: usize,
     pub max_password_concurrency: usize,
 
@@ -393,6 +410,23 @@ impl Config {
             file.server.public_origin.clone(),
             || format!("https://inbox.{mail_domain}"),
         );
+        let allowed_hosts = match env.raw("ALLOWED_HOSTS") {
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect(),
+            None => file
+                .server
+                .allowed_hosts
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
         let log_level = pick(env.string("RUST_LOG"), file.server.log.clone(), || {
             "info".to_string()
         });
@@ -452,6 +486,7 @@ impl Config {
             tls_cert_path,
             tls_key_path,
             public_origin,
+            allowed_hosts,
             log_level,
             config_file: config_file_path,
             config_permissions_warning: None,
@@ -577,7 +612,7 @@ impl Config {
             max_smtp_conns_global: pick(
                 env.usize("MAX_SMTP_CONNS_GLOBAL")?,
                 file.limits.max_smtp_conns_global,
-                || 64,
+                || 128,
             ),
             max_smtp_inflight_bytes: pick(
                 env.usize("MAX_SMTP_INFLIGHT_BYTES")?,
@@ -591,6 +626,27 @@ impl Config {
                 env.usize("MAX_MSGS_PER_IP_PER_MIN")?,
                 file.limits.max_msgs_per_ip_per_min,
                 || 30,
+            ),
+            max_msgs_per_ip_per_day: pick(
+                env.usize("MAX_MSGS_PER_IP_PER_DAY")?,
+                file.limits.max_msgs_per_ip_per_day,
+                || 1000,
+            ),
+            max_bytes_per_ip_per_day: pick(
+                env.u64("MAX_BYTES_PER_IP_PER_DAY")?,
+                file_bytes(
+                    "limits.max_bytes_per_ip_per_day",
+                    file.limits.max_bytes_per_ip_per_day.as_ref(),
+                )?,
+                || 256 * 1024 * 1024,
+            ),
+            max_http_render_inflight_bytes: pick(
+                env.usize("MAX_HTTP_RENDER_INFLIGHT_BYTES")?,
+                file_bytes_usize(
+                    "limits.max_http_render_inflight_bytes",
+                    file.limits.max_http_render_inflight_bytes.as_ref(),
+                )?,
+                || 64 * 1024 * 1024,
             ),
             max_sse_per_user: pick(
                 env.usize("MAX_SSE_PER_USER")?,
@@ -736,6 +792,26 @@ impl Config {
         }
     }
 
+    /// Extract the normalized host (without port) from a `Host` header value
+    /// and check whether it is permitted (PUBLIC_ORIGIN host, loopback, or
+    /// explicitly configured `ALLOWED_HOSTS`). Defends against DNS rebinding.
+    pub fn is_allowed_http_host(&self, raw_host: &str) -> bool {
+        let Some(host) = extract_host_without_port(raw_host) else {
+            return false;
+        };
+        if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+            return true;
+        }
+        if let Some(origin_host) = extract_origin_host(&self.public_origin)
+            && host == origin_host
+        {
+            return true;
+        }
+        self.allowed_hosts
+            .iter()
+            .any(|allowed| extract_host_without_port(allowed).is_some_and(|norm| norm == host))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.auth.validate()?;
         if self.auth.mode == AuthMode::None
@@ -746,6 +822,21 @@ impl Config {
                 "AUTH_MODE=none refuses non-loopback HTTP_BIND '{}'; bind to 127.0.0.1/::1/localhost or set AUTH_NONE_ALLOW_NON_LOOPBACK=1",
                 self.http_bind
             ));
+        }
+        if self.auth.mode == AuthMode::Header
+            && self.internal_auth_token.is_none()
+            && !self.auth.allow_header_without_internal_token
+            && !is_loopback_bind(&self.http_bind)
+        {
+            return Err(format!(
+                "AUTH_MODE=header refuses non-loopback HTTP_BIND '{}' without INTERNAL_AUTH_TOKEN; set INTERNAL_AUTH_TOKEN, bind to loopback, or set AUTH_HEADER_ALLOW_NO_INTERNAL_TOKEN=1",
+                self.http_bind
+            ));
+        }
+        for host in &self.allowed_hosts {
+            if extract_host_without_port(host).is_none() {
+                return Err(format!("invalid ALLOWED_HOSTS entry '{host}'"));
+            }
         }
         if !is_valid_dns_name(&self.mail_domain) {
             return Err(format!("invalid MAIL_DOMAIN '{}'", self.mail_domain));
@@ -790,6 +881,9 @@ impl Config {
         if self.lock_duration_secs > self.max_lock_horizon_secs {
             return Err("LOCK_DURATION_SECS cannot exceed MAX_LOCK_HORIZON_SECS".to_string());
         }
+        if self.idle_unlocked_ttl_secs < 0 {
+            return Err("IDLE_UNLOCKED_TTL_SECS cannot be negative".to_string());
+        }
         if self.tombstone_ttl_secs < 0 {
             return Err("TOMBSTONE_TTL_SECS cannot be negative".to_string());
         }
@@ -799,13 +893,37 @@ impl Config {
         if self.max_recipients == 0 || self.max_recipients > 100 {
             return Err("MAX_RECIPIENTS must be between 1 and 100".to_string());
         }
+        if self.max_total_bytes == 0 {
+            return Err("MAX_TOTAL_BYTES must be >= 1".to_string());
+        }
+        if self.max_unclaimed_messages == 0 || self.max_unclaimed_bytes == 0 {
+            return Err("MAX_UNCLAIMED_MESSAGES and MAX_UNCLAIMED_BYTES must be >= 1".to_string());
+        }
         if self.max_messages_per_address == 0
             || self.max_bytes_per_address < self.max_message_bytes as u64
         {
             return Err("per-address caps must allow at least one max-size message".to_string());
         }
+        if self.max_locks_per_user == 0 {
+            return Err("MAX_LOCKS_PER_USER must be >= 1".to_string());
+        }
         if self.max_permanent_per_user == 0 {
             return Err("MAX_PERMANENT_PER_USER must be >= 1".to_string());
+        }
+        if self.max_conns_per_ip == 0 {
+            return Err("MAX_CONNS_PER_IP must be >= 1".to_string());
+        }
+        if self.max_msgs_per_ip_per_min == 0 {
+            return Err("MAX_MSGS_PER_IP_PER_MIN must be >= 1".to_string());
+        }
+        if self.max_msgs_per_ip_per_day == 0 {
+            return Err("MAX_MSGS_PER_IP_PER_DAY must be >= 1".to_string());
+        }
+        if self.max_bytes_per_ip_per_day < self.max_message_bytes as u64 {
+            return Err("MAX_BYTES_PER_IP_PER_DAY must be >= MAX_MESSAGE_BYTES".to_string());
+        }
+        if self.max_http_render_inflight_bytes < self.max_message_bytes {
+            return Err("MAX_HTTP_RENDER_INFLIGHT_BYTES must be >= MAX_MESSAGE_BYTES".to_string());
         }
         if self.max_sse_per_user == 0 {
             return Err("MAX_SSE_PER_USER must be >= 1".to_string());
@@ -965,15 +1083,55 @@ impl<'a> Env<'a> {
             }),
         }
     }
+}
 
-    fn bool(&self, key: &str) -> Option<bool> {
-        self.raw(key).map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
+fn extract_origin_host(origin: &str) -> Option<String> {
+    let rest = origin
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| origin.trim().strip_prefix("http://"))?;
+    let authority = rest.split('/').next()?;
+    extract_host_without_port(authority)
+}
+
+pub(crate) fn extract_host_without_port(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\')
         })
+    {
+        return None;
     }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let addr = &rest[..end];
+        if addr.is_empty() || addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let trailing = &rest[end + 1..];
+        if !trailing.is_empty() {
+            let port_str = trailing.strip_prefix(':')?;
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        return Some(format!("[{}]", addr.to_ascii_lowercase()));
+    }
+
+    let host = match trimmed.rsplit_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return None;
+            }
+            h
+        }
+        None => trimmed,
+    };
+    if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
 }
 
 /// Environment value if present, else the file value, else the default.

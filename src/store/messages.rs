@@ -26,11 +26,15 @@ impl Store {
         now: i64,
     ) -> Result<(String, Option<String>), StoreError> {
         let lp = Self::normalize_local_part(local_part, &self.config.mail_domain)?;
+        if self.is_reserved_local_part(&lp) {
+            return Err(StoreError::ReservedLocalPart(lp));
+        }
         let msg_id = Uuid::now_v7().to_string();
 
         let pending_guard = self.track_pending_blob(&msg_id);
-        let (final_path, disk_bytes) = self.write_blob_atomic(&msg_id, raw)?;
-        let size_bytes = disk_bytes as i64;
+        let (final_path, disk_len) = self.write_blob_atomic(&msg_id, raw)?;
+        let raw_size_bytes = raw.len() as i64;
+        let disk_bytes = disk_len as i64;
 
         let db_result: Result<(Vec<String>, Option<String>), StoreError> = (|| {
             let mut conn = self.lock_conn();
@@ -42,21 +46,21 @@ impl Store {
 
             let mut to_unlink = Self::purge_expired_lock_for_local_part(&tx, &lp, now)?;
 
-            let addr_row: Option<(i64, Option<String>, i64)> = tx
+            let addr_row: Option<(i64, Option<String>, i64, Option<String>)> = tx
                 .query_row(
-                    "SELECT id, owner_id, is_permanent FROM addresses WHERE local_part = ?1",
+                    "SELECT id, owner_id, is_permanent, lock_password_hash FROM addresses WHERE local_part = ?1",
                     params![lp],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
 
-            let (address_id, owner_id, is_permanent) = match addr_row {
-                Some((id, owner_id, is_perm_i)) => {
+            let (address_id, owner_id, is_permanent, has_password_lock) = match addr_row {
+                Some((id, owner_id, is_perm_i, lock_hash)) => {
                     tx.execute(
                         "UPDATE addresses SET last_activity_at = ?1 WHERE id = ?2",
                         params![now, id],
                     )?;
-                    (id, owner_id, is_perm_i != 0)
+                    (id, owner_id, is_perm_i != 0, lock_hash.is_some())
                 }
                 None => {
                     tx.execute(
@@ -64,11 +68,11 @@ impl Store {
                          VALUES (?1, NULL, NULL, ?2, ?2, NULL, 0, 0, 1)",
                         params![lp, now],
                     )?;
-                    (tx.last_insert_rowid(), None, false)
+                    (tx.last_insert_rowid(), None, false, false)
                 }
             };
 
-            let is_owned = owner_id.is_some();
+            let is_protected = owner_id.is_some() || has_password_lock;
             let (unread_ttl, read_ttl) = if is_permanent {
                 (
                     self.config.permanent_unread_ttl_secs,
@@ -79,23 +83,24 @@ impl Store {
             };
 
             let evicted =
-                self.enforce_quotas_tx(&tx, address_id, &lp, is_owned, size_bytes as u64, now)?;
+                self.enforce_quotas_tx(&tx, address_id, &lp, is_protected, disk_bytes as u64, now)?;
             to_unlink.extend(evicted);
 
             tx.execute(
                 "INSERT INTO messages (
                     id, address_id, received_at, first_read_at, extended_until,
-                    unread_ttl_secs, read_ttl_secs, size_bytes,
+                    unread_ttl_secs, read_ttl_secs, size_bytes, disk_bytes,
                     envelope_from, envelope_to, header_from, header_to,
                     subject, snippet, has_attachments
-                 ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     msg_id,
                     address_id,
                     now,
                     unread_ttl,
                     read_ttl,
-                    size_bytes,
+                    raw_size_bytes,
+                    disk_bytes,
                     envelope_from,
                     envelope_to,
                     summary.header_from,
@@ -129,15 +134,20 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         address_id: i64,
         local_part: &str,
-        is_owned: bool,
-        incoming_bytes: u64,
+        is_protected: bool,
+        incoming_disk_bytes: u64,
         now: i64,
     ) -> Result<Vec<String>, StoreError> {
         let mut evicted = Vec::new();
 
+        // 1. Per-address quota:
+        //    - Protected (user-owned, permanent, or password-locked) inboxes refuse
+        //      new mail with StorageFull (452) instead of letting an outsider push out
+        //      the owner's existing messages.
+        //    - Public unclaimed catch-all inboxes evict soonest-expiring mail (FIFO).
         loop {
             let (addr_count, addr_bytes): (i64, i64) = tx.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                "SELECT COUNT(*), COALESCE(SUM(disk_bytes), 0)
                  FROM messages
                  WHERE address_id = ?1 AND expires_at > ?2",
                 params![address_id, now],
@@ -145,10 +155,14 @@ impl Store {
             )?;
 
             let over_count = (addr_count as usize) >= self.config.max_messages_per_address;
-            let over_bytes = (addr_bytes as u64).saturating_add(incoming_bytes)
+            let over_bytes = (addr_bytes as u64).saturating_add(incoming_disk_bytes)
                 > self.config.max_bytes_per_address;
             if !over_count && !over_bytes {
                 break;
+            }
+
+            if is_protected {
+                return Err(StoreError::StorageFull);
             }
 
             let oldest: Option<String> = tx
@@ -159,7 +173,7 @@ impl Store {
                 )
                 .optional()?;
             let Some(old_id) = oldest else {
-                break;
+                return Err(StoreError::StorageFull);
             };
             tx.execute("DELETE FROM messages WHERE id = ?1", params![old_id])?;
             evicted.push(old_id);
@@ -169,44 +183,110 @@ impl Store {
             tracing::warn!(
                 local_part = %local_part,
                 evicted_count = evicted.len(),
-                "Evicted oldest messages within address due to per-address quota"
+                "Evicted oldest messages within unclaimed address due to per-address quota"
             );
         }
 
-        // O(1) trigger-maintained counters instead of corpus-wide scans. The
-        // counters include expired-but-not-yet-swept rows, which matches the
-        // actual on-disk usage; the janitor removes those within a minute.
-        let (total_count, total_bytes): (i64, i64) = tx.query_row(
-            "SELECT msg_count, msg_bytes FROM storage_stats WHERE id = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        if (total_bytes as u64).saturating_add(incoming_bytes) > self.config.max_total_bytes {
-            return Err(StoreError::StorageFull);
-        }
-
-        if !is_owned
-            && ((total_count as u64) >= self.config.max_unclaimed_messages as u64
-                || (total_bytes as u64).saturating_add(incoming_bytes)
-                    > self.config.max_unclaimed_bytes)
-        {
-            // The global counters cannot rule out an unclaimed-quota
-            // violation (only near the unclaimed caps); run the exact scan.
-            let (unclaimed_cnt, unclaimed_bytes): (i64, i64) = tx.query_row(
-                "SELECT COUNT(m.id), COALESCE(SUM(m.size_bytes), 0)
-                 FROM messages m
-                 JOIN addresses a ON a.id = m.address_id
-                 WHERE a.owner_id IS NULL AND m.expires_at > ?1",
-                params![now],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if (unclaimed_cnt as usize) >= self.config.max_unclaimed_messages
-                || (unclaimed_bytes as u64).saturating_add(incoming_bytes)
-                    > self.config.max_unclaimed_bytes
+        // 2. Global unclaimed pool: evict oldest unclaimed messages globally (FIFO)
+        //    instead of rejecting all public mail, so a single spammer cannot DoS
+        //    public catch-all delivery for 24h. Never touches owned or password-locked mail.
+        if !is_protected {
+            if self.config.max_unclaimed_messages == 0
+                || incoming_disk_bytes > self.config.max_unclaimed_bytes
             {
                 return Err(StoreError::StorageFull);
             }
+            let mut global_unclaimed_evicted = 0usize;
+            loop {
+                let (total_count, total_bytes): (i64, i64) = tx.query_row(
+                    "SELECT msg_count, msg_bytes FROM storage_stats WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let maybe_over = (total_count as u64) >= self.config.max_unclaimed_messages as u64
+                    || (total_bytes as u64).saturating_add(incoming_disk_bytes)
+                        > self.config.max_unclaimed_bytes;
+                if !maybe_over {
+                    break;
+                }
+
+                let (unclaimed_cnt, unclaimed_bytes): (i64, i64) = tx.query_row(
+                    "SELECT COUNT(m.id), COALESCE(SUM(m.disk_bytes), 0)
+                     FROM messages m
+                     JOIN addresses a ON a.id = m.address_id
+                     WHERE a.owner_id IS NULL
+                       AND a.lock_password_hash IS NULL
+                       AND m.expires_at > ?1",
+                    params![now],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if (unclaimed_cnt as usize) < self.config.max_unclaimed_messages
+                    && (unclaimed_bytes as u64).saturating_add(incoming_disk_bytes)
+                        <= self.config.max_unclaimed_bytes
+                {
+                    break;
+                }
+
+                let oldest_unclaimed: Option<String> = tx
+                    .query_row(
+                        "SELECT m.id
+                         FROM messages m
+                         JOIN addresses a ON a.id = m.address_id
+                         WHERE a.owner_id IS NULL
+                           AND a.lock_password_hash IS NULL
+                         ORDER BY m.expires_at ASC, m.received_at ASC
+                         LIMIT 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(old_id) = oldest_unclaimed else {
+                    return Err(StoreError::StorageFull);
+                };
+                tx.execute("DELETE FROM messages WHERE id = ?1", params![old_id])?;
+                evicted.push(old_id);
+                global_unclaimed_evicted += 1;
+            }
+            if global_unclaimed_evicted > 0 {
+                tracing::warn!(
+                    evicted_count = global_unclaimed_evicted,
+                    "Evicted oldest unclaimed messages globally (FIFO) to stay within unclaimed quota"
+                );
+            }
+        }
+
+        // 3. Global total disk budget: reclaim oldest unclaimed messages first so
+        //    unclaimed traffic cannot starve protected inboxes; fail with StorageFull
+        //    only if protected mail alone fills `max_total_bytes`.
+        loop {
+            let total_bytes: i64 = tx.query_row(
+                "SELECT msg_bytes FROM storage_stats WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            if (total_bytes as u64).saturating_add(incoming_disk_bytes)
+                <= self.config.max_total_bytes
+            {
+                break;
+            }
+            let oldest_unclaimed: Option<String> = tx
+                .query_row(
+                    "SELECT m.id
+                     FROM messages m
+                     JOIN addresses a ON a.id = m.address_id
+                     WHERE a.owner_id IS NULL
+                       AND a.lock_password_hash IS NULL
+                     ORDER BY m.expires_at ASC, m.received_at ASC
+                     LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(old_id) = oldest_unclaimed else {
+                return Err(StoreError::StorageFull);
+            };
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![old_id])?;
+            evicted.push(old_id);
         }
 
         Ok(evicted)
@@ -252,7 +332,7 @@ impl Store {
 
         if let Some(hash) = lock_hash {
             if verified_hash != Some(hash) {
-                self.check_password_gate(hash, password)?;
+                self.check_password_gate(local_part, hash, password, now)?;
             }
         } else if locked_until.is_some() {
             if owner_id != Some(user_id) {
@@ -683,13 +763,30 @@ impl Store {
         Ok((count, bytes))
     }
 
+    /// Best-effort uncompressed size hint used by HTTP endpoints to reserve
+    /// bounded render memory before decompressing and parsing a message blob.
+    pub fn message_raw_size_hint(&self, msg_id: &str) -> Option<usize> {
+        let valid_id = Self::validate_msg_id(msg_id).ok()?;
+        let conn = self.lock_conn();
+        let size: Option<i64> = conn
+            .query_row(
+                "SELECT size_bytes FROM messages WHERE id = ?1",
+                params![valid_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        size.and_then(|n| usize::try_from(n).ok())
+    }
+
     /// Independent scan of the message table; used by tests to validate that
     /// the trigger-maintained `storage_stats` counters never drift.
     #[cfg(test)]
     pub(crate) fn table_message_totals(&self) -> (i64, i64) {
         let conn = self.lock_conn();
         conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM messages",
+            "SELECT COUNT(*), COALESCE(SUM(disk_bytes), 0) FROM messages",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

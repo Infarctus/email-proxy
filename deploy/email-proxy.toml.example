@@ -26,8 +26,10 @@ http_bind = "127.0.0.1:18025"
 # example uses the systemd install path. Relative paths resolve against the
 # working directory, not against this file, so prefer an absolute path.
 data_dir = "/var/lib/email-proxy/data"
-# Public origin used by the CSRF guard; must match the browser URL.
+# Public origin used by the CSRF guard and Host allowlist; must match the browser URL.
 public_origin = "https://inbox.example.org"
+# Optional extra Host header values allowed beyond public_origin and loopback (e.g. Tailscale MagicDNS).
+# allowed_hosts = ["inbox.tailnet.ts.net"]
 # tracing filter, the equivalent of RUST_LOG.
 log = "info"
 
@@ -51,6 +53,8 @@ anonymous_user_name = "Anonymous"
 # Required for AUTH_MODE=none on a non-loopback HTTP bind. Only enable on a
 # trusted network.
 # allow_none_non_loopback = false
+# Escape hatch for AUTH_MODE=header on a non-loopback bind without INTERNAL_AUTH_TOKEN.
+# allow_header_without_internal_token = false
 
 [security]
 # Shared secret the proxy must send in internal_header. Strongly recommended in
@@ -84,9 +88,12 @@ max_locks_per_user = 50
 max_permanent_per_user = 5
 # Connection, rate and concurrency limits (anti-DoS).
 max_conns_per_ip = 10
-max_smtp_conns_global = 64
+max_smtp_conns_global = 128
 max_smtp_inflight_bytes = "64MiB"
 max_msgs_per_ip_per_min = 30
+max_msgs_per_ip_per_day = 1000
+max_bytes_per_ip_per_day = "256MiB"
+max_http_render_inflight_bytes = "64MiB"
 max_sse_per_user = 8
 max_password_concurrency = 4
 

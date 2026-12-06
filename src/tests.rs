@@ -40,6 +40,7 @@ pub(crate) fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Conf
         tls_cert_path: None,
         tls_key_path: None,
         public_origin: "https://inbox.example.org".to_string(),
+        allowed_hosts: Vec::new(),
         internal_auth_token: None,
         auth,
         log_level: "info".to_string(),
@@ -66,6 +67,9 @@ pub(crate) fn test_config_with_auth(dir: &TempDir, auth: AuthConfig) -> Arc<Conf
         max_smtp_conns_global: 32,
         max_smtp_inflight_bytes: 4 * 1024 * 1024,
         max_msgs_per_ip_per_min: 50,
+        max_msgs_per_ip_per_day: 1000,
+        max_bytes_per_ip_per_day: 256 * 1024 * 1024,
+        max_http_render_inflight_bytes: 16 * 1024 * 1024,
         max_sse_per_user: 4,
         max_password_concurrency: 4,
         enable_email_forwarding: true,
@@ -163,7 +167,7 @@ fn retention_24h_unread_and_4h_read_never_extends() {
 }
 
 #[test]
-fn quota_never_evicts_other_users_unclaimed_mail() {
+fn quota_unclaimed_fifo_never_evicts_owned_mail() {
     let dir = TempDir::new().unwrap();
     let mut cfg = (*test_config(&dir)).clone();
     cfg.max_unclaimed_messages = 2;
@@ -171,25 +175,49 @@ fn quota_never_evicts_other_users_unclaimed_mail() {
     let t0 = 1_700_000_000;
     let raw = sample_raw_mail("Keep me", "<p>Important</p>");
 
-    let (alice_msg, _) = store
+    // Owned/locked inbox is never evicted by unclaimed traffic.
+    store
+        .lock_address("111111", "Alice", "alice-owned", None, t0)
+        .unwrap();
+    let (owned_msg, _) = store
+        .ingest_message(
+            "alice-owned",
+            "a@b.test",
+            "alice-owned@example.org",
+            &raw,
+            t0,
+        )
+        .unwrap();
+
+    // Unclaimed pool uses global FIFO eviction so spam cannot DoS public delivery.
+    let (_u1, _) = store
         .ingest_message("alice-box", "a@b.test", "alice-box@example.org", &raw, t0)
         .unwrap();
-    let (_bob_msg, _) = store
+    let (u2, _) = store
         .ingest_message("bob-box", "a@b.test", "bob-box@example.org", &raw, t0 + 1)
         .unwrap();
+    let (u3, _) = store
+        .ingest_message(
+            "legit-box",
+            "bank@b.test",
+            "legit-box@example.org",
+            &raw,
+            t0 + 2,
+        )
+        .unwrap();
 
-    let res = store.ingest_message(
-        "spam-box",
-        "evil@b.test",
-        "spam-box@example.org",
-        &raw,
-        t0 + 2,
-    );
-    assert!(matches!(res, Err(StoreError::StorageFull)));
-
-    let (_, msgs) = store.get_inbox("111111", "alice-box", t0 + 10).unwrap();
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0].id, alice_msg);
+    // Oldest unclaimed (alice-box) evicted; bob-box, legit-box, and alice-owned remain.
+    let (_, a_msgs) = store.get_inbox("111111", "alice-box", t0 + 10).unwrap();
+    assert!(a_msgs.is_empty());
+    let (_, b_msgs) = store.get_inbox("111111", "bob-box", t0 + 10).unwrap();
+    assert_eq!(b_msgs.len(), 1);
+    assert_eq!(b_msgs[0].id, u2);
+    let (_, l_msgs) = store.get_inbox("111111", "legit-box", t0 + 10).unwrap();
+    assert_eq!(l_msgs.len(), 1);
+    assert_eq!(l_msgs[0].id, u3);
+    let (_, owned_msgs) = store.get_inbox("111111", "alice-owned", t0 + 10).unwrap();
+    assert_eq!(owned_msgs.len(), 1);
+    assert_eq!(owned_msgs[0].id, owned_msg);
 }
 
 #[test]
@@ -367,7 +395,7 @@ fn none_mode_password_locks_and_permanent_disabled() {
             "anonymous",
             "Alice",
             "secretbox",
-            Some("nope12345"),
+            Some("nope123456"),
             t0 + 90
         ),
         Err(StoreError::WrongPassword)
@@ -1214,12 +1242,10 @@ fn tombstone_blackholes_mail_blocks_plus_bypass_and_routes_owned_plus_lookup() {
         Err(StoreError::LockedByOther)
     ));
 
-    // Per-address eviction prefers soonest-expiring (expires_at ASC), protecting extended messages
+    // Per-address eviction on unlocked inboxes prefers soonest-expiring (expires_at ASC),
+    // protecting extended messages, while locked/owned inboxes refuse (StorageFull) instead of evicting.
     let (m1, _) = store
         .ingest_message("evictbox", "a@b.test", "evictbox@example.org", &raw, t0)
-        .unwrap();
-    store
-        .lock_address("111111", "Alice", "evictbox", None, t0)
         .unwrap();
     // Extend m1 well beyond m2's natural expiry
     store.read_message("111111", &m1, None, t0 + 10).unwrap();
@@ -1256,6 +1282,21 @@ fn tombstone_blackholes_mail_blocks_plus_bypass_and_routes_owned_plus_lookup() {
         !ids.contains(&m2.as_str()),
         "soonest-expiring m2 should be evicted"
     );
+
+    // Once locked, the inbox refuses further mail instead of evicting the owner's messages.
+    store
+        .lock_address("111111", "Alice", "evictbox", None, t0 + 185)
+        .unwrap();
+    assert!(matches!(
+        store.ingest_message(
+            "evictbox",
+            "spam@b.test",
+            "evictbox@example.org",
+            &raw,
+            t0 + 190,
+        ),
+        Err(StoreError::StorageFull)
+    ));
 
     // Cannot delete reserved or ownerless catch-all addresses
     store
@@ -2040,15 +2081,15 @@ fn smtp_select_data_reply_buckets() {
     );
     assert_eq!(
         select_data_reply(&[Delivered, StorageFull]),
-        ("250 2.0.0 Ok: queued", true)
+        ("452 4.3.1 Insufficient system storage", true)
     );
     assert_eq!(
         select_data_reply(&[Delivered, TempFailure]),
-        ("250 2.0.0 Ok: queued", true)
+        ("451 4.3.0 Temporary local storage failure", true)
     );
     assert_eq!(
         select_data_reply(&[Delivered, StorageFull, TempFailure]),
-        ("250 2.0.0 Ok: queued", true)
+        ("451 4.3.0 Temporary local storage failure", true)
     );
     assert_eq!(
         select_data_reply(&[StorageFull]),
@@ -3151,7 +3192,7 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
 
     // Password-locked address with email override and forward_keep_copy = false.
     let locked = store
-        .lock_address(anon, "Anonymous", "pwfwd", Some("s3cret!"), now)
+        .lock_address(anon, "Anonymous", "pwfwd", Some("s3cret!pass"), now)
         .unwrap();
     assert!(locked.locked);
     assert!(locked.owned_by_me);
@@ -3170,7 +3211,7 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
                 forward_webhook_override: None,
                 clear_webhook_override: false,
             },
-            Some("s3cret!"),
+            Some("s3cret!pass"),
             now,
         )
         .unwrap();
@@ -3197,7 +3238,7 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
     ));
 
     let (view, _) = store
-        .get_inbox_with_password(anon, "pwfwd", Some("s3cret!"), now)
+        .get_inbox_with_password(anon, "pwfwd", Some("s3cret!pass"), now)
         .unwrap();
     assert!(view.owned_by_me);
     assert!(view.forward_email_enabled);
@@ -3226,7 +3267,7 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
     // Second password-locked address falls back to anonymous_user_id defaults.
     verify_email_for_test(&store, anon, "default@gmail.com", now);
     store
-        .lock_address(anon, "Anonymous", "pwdef", Some("pass1234"), now)
+        .lock_address(anon, "Anonymous", "pwdef", Some("pass123456"), now)
         .unwrap();
     store
         .update_address_forwarding(
@@ -3241,7 +3282,7 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
                 forward_webhook_override: None,
                 clear_webhook_override: false,
             },
-            Some("pass1234"),
+            Some("pass123456"),
             now,
         )
         .unwrap();
@@ -3286,7 +3327,7 @@ async fn auth_mode_none_password_lock_forwarding_end_to_end() {
     assert_eq!(settings.daily_relay_used, 1);
 
     let (_, msgs) = store
-        .get_inbox_with_password(anon, "pwfwd", Some("s3cret!"), Store::now_secs())
+        .get_inbox_with_password(anon, "pwfwd", Some("s3cret!pass"), Store::now_secs())
         .unwrap();
     assert!(msgs.is_empty());
 }
@@ -3308,48 +3349,48 @@ fn auth_mode_none_password_lock_cap_enforced() {
         .ingest_message("existing1", "a@b.test", "existing1@example.org", &raw, now)
         .unwrap();
     store
-        .lock_address(anon, "Anonymous", "existing1", Some("pass1234"), now)
+        .lock_address(anon, "Anonymous", "existing1", Some("pass123456"), now)
         .unwrap();
 
     // 2. Brand-new address locked with password.
     store
-        .lock_address(anon, "Anonymous", "newlock1", Some("pass1234"), now)
+        .lock_address(anon, "Anonymous", "newlock1", Some("pass123456"), now)
         .unwrap();
 
     // 3. Generated address locked with password (hits cap 3/3).
     let generated = store
-        .generate_address(anon, "Anonymous", "short", true, Some("pass1234"), now)
+        .generate_address(anon, "Anonymous", "short", true, Some("pass123456"), now)
         .unwrap();
     assert!(generated.locked);
 
     // 4. All three creation paths now hit LockLimitReached.
     assert!(matches!(
-        store.lock_address(anon, "Anonymous", "newlock2", Some("pass1234"), now),
+        store.lock_address(anon, "Anonymous", "newlock2", Some("pass123456"), now),
         Err(StoreError::LockLimitReached)
     ));
     store
         .ingest_message("existing2", "a@b.test", "existing2@example.org", &raw, now)
         .unwrap();
     assert!(matches!(
-        store.lock_address(anon, "Anonymous", "existing2", Some("pass1234"), now),
+        store.lock_address(anon, "Anonymous", "existing2", Some("pass123456"), now),
         Err(StoreError::LockLimitReached)
     ));
     assert!(matches!(
-        store.generate_address(anon, "Anonymous", "short", true, Some("pass1234"), now),
+        store.generate_address(anon, "Anonymous", "short", true, Some("pass123456"), now),
         Err(StoreError::LockLimitReached)
     ));
 
     // Relocking an already-counted address must not double-count.
     store
-        .lock_address(anon, "Anonymous", "newlock1", Some("pass1234"), now + 10)
+        .lock_address(anon, "Anonymous", "newlock1", Some("pass123456"), now + 10)
         .unwrap();
 
     // Deleting one frees a slot.
     store
-        .delete_address(anon, "newlock1", Some("pass1234"), now + 10)
+        .delete_address(anon, "newlock1", Some("pass123456"), now + 10)
         .unwrap();
     store
-        .lock_address(anon, "Anonymous", "newlock2", Some("pass1234"), now + 10)
+        .lock_address(anon, "Anonymous", "newlock2", Some("pass123456"), now + 10)
         .unwrap();
 }
 
@@ -3401,14 +3442,14 @@ async fn auth_mode_none_password_concurrency_is_bounded() {
         "peak password concurrency {peak_after_lock} exceeded limit 2"
     );
 
-    // 16 concurrent wrong-password verification requests.
+    // 16 concurrent wrong-password verification requests across the 16 locked addresses.
     let mut verify_handles = Vec::new();
-    for _ in 0..16 {
+    for i in 0..16 {
         let app = app.clone();
         verify_handles.push(tokio::spawn(async move {
             app.oneshot(
                 Request::builder()
-                    .uri("/api/addresses/pwcap-0")
+                    .uri(format!("/api/addresses/pwcap-{i}"))
                     .header("x-inbox-password", "wrong-password")
                     .body(Body::empty())
                     .unwrap(),
@@ -4494,6 +4535,12 @@ fn env_cases(config_path: &str) -> Vec<EnvCase> {
         ("PUBLIC_ORIGIN", "https://mail.test".to_string(), &[], |c| {
             c.public_origin == "https://mail.test"
         }),
+        (
+            "ALLOWED_HOSTS",
+            "tailnet.example.ts.net, alt.test".to_string(),
+            &[],
+            |c| c.allowed_hosts == vec!["tailnet.example.ts.net", "alt.test"],
+        ),
         ("RUST_LOG", "debug".to_string(), &[], |c| {
             c.log_level == "debug"
         }),
@@ -4530,6 +4577,12 @@ fn env_cases(config_path: &str) -> Vec<EnvCase> {
         ("AUTH_NONE_ALLOW_NON_LOOPBACK", "1".to_string(), &[], |c| {
             c.auth.allow_non_loopback
         }),
+        (
+            "AUTH_HEADER_ALLOW_NO_INTERNAL_TOKEN",
+            "1".to_string(),
+            &[],
+            |c| c.auth.allow_header_without_internal_token,
+        ),
         (
             "INTERNAL_AUTH_TOKEN",
             "shared-secret".to_string(),
@@ -4605,6 +4658,21 @@ fn env_cases(config_path: &str) -> Vec<EnvCase> {
         ("MAX_MSGS_PER_IP_PER_MIN", "44".to_string(), &[], |c| {
             c.max_msgs_per_ip_per_min == 44
         }),
+        ("MAX_MSGS_PER_IP_PER_DAY", "555".to_string(), &[], |c| {
+            c.max_msgs_per_ip_per_day == 555
+        }),
+        (
+            "MAX_BYTES_PER_IP_PER_DAY",
+            "67108864".to_string(),
+            &[],
+            |c| c.max_bytes_per_ip_per_day == 67_108_864,
+        ),
+        (
+            "MAX_HTTP_RENDER_INFLIGHT_BYTES",
+            "33554432".to_string(),
+            &[],
+            |c| c.max_http_render_inflight_bytes == 33_554_432,
+        ),
         ("MAX_SSE_PER_USER", "6".to_string(), &[], |c| {
             c.max_sse_per_user == 6
         }),

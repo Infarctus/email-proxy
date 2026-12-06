@@ -24,7 +24,9 @@ services:
       # Set AUTH_MODE=none ONLY on a private/trusted network (e.g. Tailscale/LAN);
       # the container image binds 0.0.0.0:18025, so AUTH_MODE=none also requires
       # AUTH_NONE_ALLOW_NON_LOOPBACK=1.
-      # For public deployments, keep AUTH_MODE=header (default) and set INTERNAL_AUTH_TOKEN.
+      # For public deployments, keep AUTH_MODE=header (default) and set INTERNAL_AUTH_TOKEN
+      # (required on non-loopback HTTP binds such as containers unless
+      # AUTH_HEADER_ALLOW_NO_INTERNAL_TOKEN=1 is set).
       AUTH_MODE: header
       # AUTH_NONE_ALLOW_NON_LOOPBACK: "1"
       # INTERNAL_AUTH_TOKEN: "<openssl rand -hex 32>"
@@ -52,7 +54,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 384m
+    mem_limit: 512m
     healthcheck:
       test: ["CMD", "/usr/local/bin/email-proxy", "--healthcheck"]
       interval: 30s

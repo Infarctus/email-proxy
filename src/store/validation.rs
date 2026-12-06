@@ -5,13 +5,19 @@ impl Store {
         format!("{local_part}@{}", self.config.mail_domain)
     }
 
-    pub(super) fn is_reserved_local_part(&self, lp: &str) -> bool {
-        if RESERVED_LOCAL_PARTS.contains(&lp) {
+    pub(crate) fn is_relay_bounce_local_part(&self, lp: &str) -> bool {
+        let base = lp.split_once('+').map(|(b, _)| b).unwrap_or(lp);
+        self.config
+            .relay_from_local_part_on_domain()
+            .is_some_and(|relay_lp| lp == relay_lp || base == relay_lp)
+    }
+
+    pub(crate) fn is_reserved_local_part(&self, lp: &str) -> bool {
+        let base = lp.split_once('+').map(|(b, _)| b).unwrap_or(lp);
+        if RESERVED_LOCAL_PARTS.contains(&lp) || RESERVED_LOCAL_PARTS.contains(&base) {
             return true;
         }
-        if let Some(relay_lp) = self.config.relay_from_local_part_on_domain()
-            && lp == relay_lp
-        {
+        if self.is_relay_bounce_local_part(lp) {
             return true;
         }
         false

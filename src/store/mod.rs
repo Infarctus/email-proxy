@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -95,7 +95,7 @@ type MessageOwnerRow = (
     Option<String>, // address lock_password_hash (AUTH_MODE=none password locks)
 );
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const VERIFY_RESEND_COOLDOWN_SECS: i64 = 60;
 const VERIFY_TOKEN_BYTES: usize = 32;
 pub const VERIFY_TOKEN_STR_LEN: usize = 43;
@@ -109,6 +109,21 @@ const RESERVED_LOCAL_PARTS: &[&str] = &[
     "no-reply",
     "bounce",
     "bounces",
+    // CA/B Forum BR §3.2.2.4.4 constructed DCV addresses & well-known role accounts.
+    "admin",
+    "administrator",
+    "hostmaster",
+    "webmaster",
+    "root",
+    "security",
+    "ssladmin",
+    "ssladministrator",
+    "sslwebmaster",
+    "sysadmin",
+    "info",
+    "support",
+    "noc",
+    "dns",
 ];
 const SHORT_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
 
@@ -126,6 +141,7 @@ pub enum StoreError {
     PermanentDisabled,
     PasswordRequired,
     WrongPassword,
+    PasswordRateLimited(i64),
     EmailNotVerified,
     VerifyCooldown(i64),
     VerifyLimitReached,
@@ -135,8 +151,18 @@ pub enum StoreError {
     Db(rusqlite::Error),
 }
 
-const MIN_LOCK_PASSWORD_CHARS: usize = 4;
+const MIN_LOCK_PASSWORD_CHARS: usize = 10;
 const MAX_LOCK_PASSWORD_CHARS: usize = 128;
+const PASSWORD_THROTTLE_THRESHOLD: u32 = 5;
+const PASSWORD_THROTTLE_MAX_SECS: i64 = 300;
+const PASSWORD_THROTTLE_RESET_SECS: i64 = 900;
+
+#[derive(Debug, Clone, Copy)]
+struct PasswordThrottleState {
+    failures: u32,
+    locked_until: i64,
+    last_failure_at: i64,
+}
 
 #[cfg(test)]
 struct PasswordOpGuard {
@@ -202,6 +228,10 @@ impl std::fmt::Display for StoreError {
             }
             Self::PasswordRequired => write!(f, "Password required"),
             Self::WrongPassword => write!(f, "Incorrect password"),
+            Self::PasswordRateLimited(wait) => write!(
+                f,
+                "Too many incorrect password attempts; please wait {wait}s before retrying"
+            ),
             Self::EmailNotVerified => write!(
                 f,
                 "Forwarding email address is not confirmed yet. Check the recipient inbox for the confirmation link"
@@ -384,6 +414,7 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     config: Arc<Config>,
     pending_blobs: Arc<Mutex<HashSet<String>>>,
+    password_failures: Arc<Mutex<HashMap<String, PasswordThrottleState>>>,
     #[cfg(test)]
     password_active: Arc<AtomicUsize>,
     #[cfg(test)]
@@ -499,6 +530,7 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             config,
             pending_blobs: Arc::new(Mutex::new(HashSet::new())),
+            password_failures: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             password_active: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -536,18 +568,71 @@ impl Store {
             .is_ok()
     }
 
-    /// Check access to an address that carries a `lock_password_hash`.
-    /// `None` -> PasswordRequired, mismatch -> WrongPassword, match -> Ok.
+    /// Check access to an address that carries a `lock_password_hash`, with
+    /// per-address exponential backoff on repeated wrong guesses so brute-force
+    /// attempts cannot guess passwords or starve the Argon2 concurrency budget.
+    /// `None` -> PasswordRequired, throttled -> PasswordRateLimited,
+    /// mismatch -> WrongPassword, match -> Ok.
     pub(super) fn check_password_gate(
         &self,
+        throttle_key: &str,
         hash: &str,
         password: Option<&str>,
+        now: i64,
     ) -> Result<(), StoreError> {
-        match password {
-            None => Err(StoreError::PasswordRequired),
-            Some(pw) if self.verify_lock_password(hash, pw) => Ok(()),
-            Some(_) => Err(StoreError::WrongPassword),
+        let Some(pw) = password else {
+            return Err(StoreError::PasswordRequired);
+        };
+
+        {
+            let map = self
+                .password_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = map.get(throttle_key)
+                && state.locked_until > now
+            {
+                return Err(StoreError::PasswordRateLimited(state.locked_until - now));
+            }
         }
+
+        if self.verify_lock_password(hash, pw) {
+            self.password_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(throttle_key);
+            return Ok(());
+        }
+
+        let mut map = self
+            .password_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(throttle_key.to_string())
+            .or_insert(PasswordThrottleState {
+                failures: 0,
+                locked_until: 0,
+                last_failure_at: now,
+            });
+        if now.saturating_sub(entry.last_failure_at) > PASSWORD_THROTTLE_RESET_SECS {
+            entry.failures = 0;
+            entry.locked_until = 0;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_failure_at = now;
+        if entry.failures >= PASSWORD_THROTTLE_THRESHOLD {
+            let exp = (entry.failures - PASSWORD_THROTTLE_THRESHOLD).min(8);
+            let delay = (2i64.saturating_pow(exp)).min(PASSWORD_THROTTLE_MAX_SECS);
+            entry.locked_until = now.saturating_add(delay);
+        }
+        if map.len() > 4096 {
+            map.retain(|_, s| {
+                s.locked_until > now
+                    || now.saturating_sub(s.last_failure_at) <= PASSWORD_THROTTLE_RESET_SECS
+            });
+        }
+        Err(StoreError::WrongPassword)
     }
 
     pub(super) fn preverify_address_password(
@@ -556,21 +641,41 @@ impl Store {
         password: Option<&str>,
         now: i64,
     ) -> Result<Option<String>, StoreError> {
-        let hash: Option<String> = {
+        let target: Option<(String, String)> = {
             let conn = self.lock_conn();
-            conn.query_row(
-                "SELECT lock_password_hash FROM addresses
-                 WHERE local_part = ?1
-                   AND lock_password_hash IS NOT NULL
-                   AND (locked_until IS NULL OR locked_until > ?2)",
-                params![lp, now],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten()
+            let direct: Option<String> = conn
+                .query_row(
+                    "SELECT lock_password_hash FROM addresses
+                     WHERE local_part = ?1
+                       AND lock_password_hash IS NOT NULL
+                       AND (locked_until IS NULL OR locked_until > ?2)",
+                    params![lp, now],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(h) = direct {
+                Some((lp.to_string(), h))
+            } else if let Some((base, _)) = lp.split_once('+')
+                && !base.is_empty()
+            {
+                conn.query_row(
+                    "SELECT lock_password_hash FROM addresses
+                     WHERE local_part = ?1
+                       AND lock_password_hash IS NOT NULL
+                       AND (is_permanent = 1 OR (locked_until IS NOT NULL AND locked_until > ?2))",
+                    params![base, now],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten()
+                .map(|h| (base.to_string(), h))
+            } else {
+                None
+            }
         };
-        if let Some(h) = hash {
-            self.check_password_gate(&h, password)?;
+        if let Some((key, h)) = target {
+            self.check_password_gate(&key, &h, password, now)?;
             return Ok(Some(h));
         }
         Ok(None)
@@ -583,10 +688,10 @@ impl Store {
         now: i64,
         require_live: bool,
     ) -> Result<Option<String>, StoreError> {
-        let hash: Option<String> = {
+        let target: Option<(String, String)> = {
             let conn = self.lock_conn();
             let sql = if require_live {
-                "SELECT a.lock_password_hash
+                "SELECT a.local_part, a.lock_password_hash
                  FROM messages m
                  JOIN addresses a ON a.id = m.address_id
                  WHERE m.id = ?1 AND m.expires_at > ?2
@@ -594,7 +699,7 @@ impl Store {
                    AND a.lock_password_hash IS NOT NULL
                    AND (a.locked_until IS NULL OR a.locked_until > ?2)"
             } else {
-                "SELECT a.lock_password_hash
+                "SELECT a.local_part, a.lock_password_hash
                  FROM messages m
                  JOIN addresses a ON a.id = m.address_id
                  WHERE m.id = ?1
@@ -602,12 +707,14 @@ impl Store {
                    AND a.lock_password_hash IS NOT NULL
                    AND (a.locked_until IS NULL OR a.locked_until > ?2)"
             };
-            conn.query_row(sql, params![msg_id, now], |r| r.get(0))
-                .optional()?
-                .flatten()
+            conn.query_row(sql, params![msg_id, now], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?
+            .and_then(|(lp, hash)| hash.map(|h| (lp, h)))
         };
-        if let Some(h) = hash {
-            self.check_password_gate(&h, password)?;
+        if let Some((key, h)) = target {
+            self.check_password_gate(&key, &h, password, now)?;
             return Ok(Some(h));
         }
         Ok(None)

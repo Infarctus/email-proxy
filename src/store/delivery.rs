@@ -11,10 +11,13 @@ impl Store {
         let lp = Self::normalize_local_part(raw_local_part, &self.config.mail_domain)?;
 
         // Blackhole bounce traffic sent back to SMTP_RELAY_FROM if it lives on our domain
-        if let Some(relay_lp) = self.config.relay_from_local_part_on_domain()
-            && lp == relay_lp
-        {
+        if self.is_relay_bounce_local_part(&lp) {
             return Ok(DeliveryPlan::Blackhole);
+        }
+
+        // Never deliver reserved / DCV local parts (or their +tag aliases) into any inbox.
+        if self.is_reserved_local_part(&lp) {
+            return Err(StoreError::ReservedLocalPart(lp));
         }
 
         let (plan, to_unlink) = {
@@ -33,22 +36,22 @@ impl Store {
                 return Ok(DeliveryPlan::Blackhole);
             }
 
-            // Plus-addressing support: if `base+tag` has an owned base address, route to `base`
+            // Plus-addressing support: if `base+tag` has an owned or password-locked
+            // active base address, route to `base` so mail never leaks to public catch-all.
             let mut routed_lp = lp.clone();
             if let Some(base) = plus_base {
                 to_unlink.extend(Self::purge_expired_lock_for_local_part(&tx, base, now)?);
-                let base_owned: Option<String> = tx
+                let base_protected: Option<i64> = tx
                     .query_row(
-                        "SELECT owner_id FROM addresses
+                        "SELECT id FROM addresses
                          WHERE local_part = ?1
-                           AND owner_id IS NOT NULL
+                           AND (owner_id IS NOT NULL OR lock_password_hash IS NOT NULL)
                            AND (is_permanent = 1 OR (locked_until IS NOT NULL AND locked_until > ?2))",
                         params![base, now],
                         |r| r.get(0),
                     )
-                    .optional()?
-                    .flatten();
-                if base_owned.is_some() {
+                    .optional()?;
+                if base_protected.is_some() {
                     routed_lp = base.to_string();
                 }
             }
