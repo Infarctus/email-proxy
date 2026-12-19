@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "email-proxy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ammonia",
  "argon2",
