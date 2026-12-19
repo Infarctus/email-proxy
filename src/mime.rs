@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine;
-use mail_parser::{Addr, Address, MessageParser, MimeHeaders};
+use mail_parser::{
+    Addr, Address, Encoding, MessageParser, MessagePart, MimeHeaders, parsers::MessageStream,
+};
 use serde::Serialize;
 
 const MAX_INLINE_CID_BYTES: usize = 2 * 1024 * 1024;
@@ -68,10 +70,42 @@ pub fn has_forwarded_loop_header(raw: &[u8]) -> bool {
         .any(|h| h.name().eq_ignore_ascii_case("x-email-proxy-forwarded"))
 }
 
+// mail-parser converts text (including HTML) to UTF-8 before exposing
+// contents(). Decode only the transfer encoding for files sent onward.
+fn forwarded_file_bytes(raw: &[u8], part: &MessagePart<'_>) -> Vec<u8> {
+    if !part.is_text() {
+        return part.contents().to_vec();
+    }
+    let Some(body) = raw.get(part.offset_body as usize..part.offset_end as usize) else {
+        return part.contents().to_vec();
+    };
+    let mut stream = MessageStream::new(body);
+    match part.encoding {
+        Encoding::None => body.to_vec(),
+        Encoding::Base64 => stream.decode_base64_mime(b"").1.into_owned(),
+        Encoding::QuotedPrintable => stream.decode_quoted_printable_mime(b"").1.into_owned(),
+    }
+}
+
+fn forwarded_content_type(part: &MessagePart<'_>) -> String {
+    let mut mime = part_mime_type(part);
+    // Keep the charset with the original bytes for the email relay and preview.
+    if let Some(charset) = part.content_type().and_then(|ct| ct.attribute("charset"))
+        && (1..=64).contains(&charset.len())
+        && charset
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        mime.push_str("; charset=");
+        mime.push_str(charset);
+    }
+    mime
+}
+
 /// Extract the parts needed to forward a message. When
-/// `include_attachment_bytes` is false (e.g. only the Discord webhook is
-/// enabled, which needs just filenames), attachment payloads are skipped
-/// instead of being copied out of the parsed message.
+/// `include_attachment_bytes` is false, attachment payloads are skipped
+/// instead of being copied out of the parsed message. Callers that relay the
+/// files by email or upload them to a webhook must pass true.
 pub fn extract_forward_parts(
     raw: &[u8],
     fallback_from: &str,
@@ -118,9 +152,9 @@ pub fn extract_forward_parts(
                 .unwrap_or_else(|| format!("attachment-{}", idx + 1));
             AttachmentData {
                 filename,
-                content_type: part_mime_type(part),
+                content_type: forwarded_content_type(part),
                 bytes: if include_attachment_bytes {
-                    part.contents().to_vec()
+                    forwarded_file_bytes(raw, part)
                 } else {
                     Vec::new()
                 },
@@ -550,11 +584,40 @@ pub fn sanitize_filename(name: &str) -> String {
         .next()
         .unwrap_or("attachment")
         .trim();
-    let cleaned: String = base
+    let (raw_stem, raw_extension) = match base.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty()
+                && !extension.is_empty()
+                && extension.chars().count() <= 16
+                && extension
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) =>
+        {
+            (stem, Some(extension))
+        }
+        _ => (base, None),
+    };
+    let mut cleaned: String = raw_stem
         .chars()
         .filter(|c| !c.is_control() && !is_bidi_or_zw(*c) && *c != '"' && *c != ';' && *c != '\0')
         .take(160)
         .collect();
+    if let Some(extension) = raw_extension {
+        let extension: String = extension
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(16)
+            .collect();
+        if !extension.is_empty() {
+            let max_stem = 160usize.saturating_sub(extension.chars().count() + 1);
+            cleaned = cleaned.chars().take(max_stem).collect();
+            if cleaned.is_empty() {
+                cleaned = "attachment".to_string();
+            }
+            cleaned.push('.');
+            cleaned.push_str(&extension);
+        }
+    }
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "attachment.bin".to_string()
     } else {
